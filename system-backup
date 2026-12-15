@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=1.7.0
+VERSION=1.8.0-dev
 started=$SECONDS
 heading() {
   printf '\n'
@@ -24,8 +24,9 @@ Usage: system-backup [--keep] [--destination DIRECTORY]
        system-backup --retry
        system-backup --tidy COMPLETED_BACKUP_DIRECTORY
        system-backup [--keep] [--destination DIRECTORY] IMAGE
-       system-backup --gpu list | --gpu setup | --help | --version
-No image argument: detect a supported live disk and create a verified compressed clone.
+       system-backup --menu | --doctor | --help | --version
+       system-backup --gpu list | --gpu setup | --gpu setup-opencl
+No image argument: interactive menu. --backup starts recovery imaging directly.
 An IMAGE argument: package an existing raw image without recreating it.
 The integrated imaging profile supports Arch-style GPT/systemd-boot/Btrfs layouts.
 Other layouts are rejected; packaging existing images works on mainstream Linux.
@@ -39,14 +40,18 @@ Uses a temporary systemd sleep/idle inhibitor where available.
 --gpu none disables GPU compression, including driver/backend probing.
 --gpu list lists GPUs, stable identifiers and backend availability; no backup is started.
 --gpu setup installs optional NVIDIA libraries in an isolated user environment.
+--gpu setup-opencl installs optional cross-vendor OpenCL Python libraries.
+--doctor shows hardware and installed tools without compute-driver probing.
 No driver, CUDA toolkit or system Python changes are required.
 --gpu N selects the numbered GPU from that list, or use its PCI address / NVIDIA UUID.
 Explicit selection prefers that GPU if its round-trip test succeeds; CPU remains fallback.
-AMD/Intel GPUs are discovered but have no implemented GPU compression backend.
+AMD/Intel/NVIDIA GPUs can use experimental OpenCL compression.
+Intel and AMD CPUs work without any GPU packages.
 Images are selective recovery clones, not forensic byte-for-byte copies.
 Environment: IMAGE_PACK_LEVEL (maximum 1-19, default 6), IMAGE_PACK_THREADS (default 0/all),
 IMAGE_PACK_RESERVE_MIB (default 1024, minimum 64). --keep retains raw image.
-Automatically benchmarks CPU compression and optional NVIDIA nvCOMP.
+Automatically benchmarks CPU compression and available GPU backends.
+Finished backup files are private and owned by the invoking user.
 Uses BLAKE3 when available, otherwise SHA-256; old checkpoints retain their hash.
 Zstandard archives remain readable with ordinary CPU-based recovery tools.
 Completed backups use one ZIP64 package containing the original Zstandard stream and recovery files.
@@ -86,7 +91,7 @@ preferred_hash() {
 }
 # Never execute user-installed GPU code as root. The worker receives only pipes.
 gpu_runtime() {
-  python3 -I - <<'PYRUNTIME'
+  python3 -I - "${1:-nvcomp}" <<'PYRUNTIME'
 import json,os,pwd,shutil,sys
 from pathlib import Path
 uid=os.geteuid()
@@ -101,7 +106,7 @@ if uid==0 and os.environ.get("SUDO_UID","").isdigit() and int(os.environ["SUDO_U
     except (KeyError,OSError): print("[]");raise SystemExit
 else:
     home=Path(pwd.getpwuid(uid).pw_dir)
-candidate=home/".local/share/system-backup/nvcomp-venv/bin/python"
+candidate=home/".local/share/system-backup"/(sys.argv[1]+"-venv")/"bin/python"
 python=str(candidate) if candidate.is_file() and (uid!=0 or prefix) else sys.executable
 print(json.dumps(prefix+[python,"-I"]))
 PYRUNTIME
@@ -133,12 +138,96 @@ gpu_setup() {
   else mv -T -- "$temporary" "$basepath/nvcomp-venv" || return 1; fi
   note 'Optional NVIDIA libraries installed. GPU compression still requires round-trip validation.'
 }
+# Optional backend; no GPU libraries are required for ordinary backups.
+opencl_setup() {
+  (( EUID != 0 )) || { note 'Run setup as your normal user.'; return 1; }
+  local basepath="$HOME/.local/share/system-backup" temporary old devices
+  [[ -f $gpu_helper ]] || { note 'OpenCL helper missing. Clone the complete repository.'; return 1; }
+  if command -v apt-get >/dev/null && ! python3 -c 'import ensurepip' >/dev/null 2>&1; then
+    confirm 'Install Python virtual environment support?' || return 1
+    as_admin apt-get install -y python3-venv || return 1
+  fi
+  mkdir -p -- "$basepath" || return 1
+  temporary=$(mktemp -d "$basepath/.opencl-install.XXXXXXXX") || return 1
+  if ! python3 -m venv "$temporary" ||
+     ! "$temporary/bin/python" -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple pyopencl numpy; then
+    rm -rf -- "$temporary"; note 'OpenCL installation failed; CPU remains available.'; return 1
+  fi
+  if [[ -e $basepath/opencl-venv ]]; then
+    old=$(mktemp -d "$basepath/.opencl-old.XXXXXXXX") || return 1
+    rmdir "$old"
+    mv -T -- "$basepath/opencl-venv" "$old" || return 1
+    if ! mv -T -- "$temporary" "$basepath/opencl-venv"; then
+      mv -T -- "$old" "$basepath/opencl-venv"; return 1
+    fi
+    rm -rf -- "$old"
+  else mv -T -- "$temporary" "$basepath/opencl-venv" || return 1; fi
+  devices=$("$basepath/opencl-venv/bin/python" -I "$gpu_helper" --list 2>/dev/null) || devices='[]'
+  note 'Optional OpenCL Python libraries installed.'
+  if [[ $devices == '[]' ]]; then
+    note 'No usable OpenCL GPU runtime found. Install the runtime appropriate to your hardware.'
+    note 'Arch: intel-compute-runtime, rocm-opencl-runtime or opencl-rusticl-mesa, opencl-nvidia.'
+    note 'Debian/Ubuntu: intel-opencl-icd, mesa-opencl-icd or vendor-supported runtime.'
+    note 'No GPU driver changes are automatic. CPU backups still work.'
+  fi
+}
+hardware_summary() {
+  local vendor model
+  vendor=$(awk -F: '/^vendor_id/{gsub(/^[ \t]+/,"",$2);print $2;exit}' /proc/cpuinfo)
+  model=$(awk -F: '/^model name/{gsub(/^[ \t]+/,"",$2);print $2;exit}' /proc/cpuinfo)
+  case $vendor in GenuineIntel) vendor=Intel;; AuthenticAMD) vendor=AMD;; esac
+  row 'CPU' "${model:-Unknown} (${vendor:-unknown vendor})"
+  row 'CPU threads' "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo unknown)"
+  row 'OS' "$(uname -srm)"
+}
+doctor() {
+  heading "System Backup v$VERSION | diagnostics"
+  hardware_summary
+  heading 'Tools'
+  local c d cls vendor
+  for c in python3 zstd sha256sum b3sum rsync btrfs sfdisk losetup findmnt lsblk sudo; do
+    if command -v "$c" >/dev/null; then row "$c" 'Available'; else row "$c" 'Not installed'; fi
+  done
+  heading 'GPU hardware (no compute-driver probing)'
+  for d in /sys/bus/pci/devices/*; do
+    [[ -r $d/class && -r $d/vendor ]] || continue
+    cls=$(<"$d/class"); vendor=$(<"$d/vendor")
+    [[ $cls == 0x03* || $cls == 0x12* ]] || continue
+    case $vendor in 0x8086) vendor=Intel;; 0x1002) vendor=AMD;; 0x10de) vendor=NVIDIA;; *) continue;; esac
+    row "${d##*/}" "$vendor"
+  done
+  note 'Run --gpu list to probe compute backends (may wake discrete GPUs).'
+  note 'Use --plan to check whether the live imaging profile supports this disk layout.'
+  note 'No packages installed and no disks written.'
+}
+menu() {
+  heading "SYSTEM BACKUP | v$VERSION"
+  hardware_summary
+  printf '\n  1  Create system recovery backup\n  2  Preview backup plan\n  3  Package an existing image\n  4  Resume interrupted backup\n  5  GPU devices and acceleration\n  6  System diagnostics\n  q  Quit\n\n'
+  local selection image
+  while :; do
+    selection=$(ask 'Choose an option: ')
+    case ${selection,,} in
+      1) exec bash "$self" --backup;;
+      2) exec bash "$self" --plan --details;;
+      3) image=$(ask 'Path to raw disk image: ')
+         if [[ $image == '~/'* ]]; then image=$HOME/${image:2}; fi
+         exec bash "$self" -- "$image";;
+      4) exec bash "$self" --retry;;
+      5) exec bash "$self" --gpu list;;
+      6) exec bash "$self" --doctor;;
+      q|quit) exit 0;;
+      *) note 'Choose 1-6 or q.';;
+    esac
+  done
+}
 # Discover display and compute adapters without requiring a vendor driver.
 # Output rows: stable ID, PCI address, name, backend status, CUDA UUID or "-".
 gpu_inventory() {
-  python3 -I - "$(gpu_runtime)" <<'PYGPU'
+  python3 -I - "$(gpu_runtime)" "$(gpu_runtime opencl)" "$gpu_helper" <<'PYGPU'
 import pathlib,subprocess,re,shutil,sys,json
 runtime=json.loads(sys.argv[1])
+opencl_runtime=json.loads(sys.argv[2]); helper=sys.argv[3]
 def run(args):
     try:
         p=subprocess.run(args,capture_output=True,text=True,timeout=5)
@@ -174,11 +263,25 @@ if any(d[2]=="0x10de" for d in devices.values()) or not devices:
 nvcomp=False
 if any(d[3]!="-" for d in devices.values()):
     nvcomp=bool(runtime and run(runtime+["-c","from nvidia import nvcomp; import numpy; print('ok')"]).strip()=="ok")
+opencl=[]
+if opencl_runtime and devices:
+    try: opencl=json.loads(run(opencl_runtime+[helper,"--list"]) or "[]")
+    except (ValueError,TypeError): pass
+def opencl_for(addr,vendor):
+    same=[r for r in opencl if r.get("vendor")==vendor]
+    matches=[r for r in same if r.get("pci")==addr]
+    if not matches and len(same)==1 and not same[0].get("pci") and sum(d[2]==vendor for d in devices.values())==1:
+        matches=same
+    return matches[0] if len(matches)==1 else None
 for addr,(stable,name,vendor,uid) in sorted(devices.items()):
     if vendor=="0x10de":
         status="nvCOMP candidate (round-trip required)" if uid!="-" and nvcomp else ("nvCOMP not available" if uid!="-" else "CUDA device unavailable")
-    elif vendor in ("0x1002","0x8086"): status="CPU fallback (GPU backend not implemented)"
+    elif vendor in ("0x1002","0x8086"): status="OpenCL backend unavailable"
     else: status="CPU fallback (unknown backend)"
+    candidate=opencl_for(addr,vendor)
+    if candidate and not status.startswith("nvCOMP candidate"):
+        status="OpenCL candidate (experimental; round-trip required)"
+        uid="ocl:"+json.dumps(candidate,separators=(",",":"))
     print("\t".join((stable,addr," ".join(name.split()),status,uid)))
 PYGPU
 }
@@ -358,6 +461,7 @@ show_build_plan() {
   heading 'SYSTEM BACKUP'
   printf '  Selective recovery image  |  v%s\n' "$VERSION"
   heading 'System'
+  hardware_summary
   row 'Source disk' "$disk ($size)"
   row 'Layout' 'GPT / EFI / Btrfs'
   row 'Used space' "$(human "$used")"
@@ -644,7 +748,7 @@ PYSET
     fi
     note "Resuming checkpoint: $phase (original snapshot time, not current live files)."
   else
-  host=$(tr -cd 'A-Za-z0-9._-' </etc/hostname); image=$out/${host:-linux}-recovery.img.partial; touch "$image"; chattr +C "$image"; truncate -s "$bytes" "$image"
+  host=$(tr -cd 'A-Za-z0-9._-' </etc/hostname); image=$out/${host:-linux}-recovery-$(basename "$out").img.partial; touch "$image"; chattr +C "$image"; truncate -s "$bytes" "$image"
   sfdisk --no-reread --no-tell-kernel "$image" < "$out/partition-table.sfdisk"; sfdisk --verify "$image"
   fi
   if [[ $phase != verified ]]; then
@@ -697,6 +801,7 @@ PYSET
   done
   cat > "$out/home-exclusions.txt" <<'EXCLUSIONS'
 /*/Linux-Recovery/***
+/*/System-Backups/***
 /*/Surface8076-Recovery/***
 /*/.cache/***
 /*/.local/share/Trash/***
@@ -940,7 +1045,7 @@ def verify(path,progress=False):
         with z.open(archive.name) as f: hash_image(f,expected,ast.st_size,progress)
         return expected
 if present(bundle):
-    trusted(bundle);expected=verify(bundle,True)
+    published=trusted(bundle);expected=verify(bundle,True)
     with archive.open("rb") as f: hash_image(f,expected,ast.st_size)
 else:
     # Preserve the verified image until the complete new package is durable.
@@ -970,14 +1075,14 @@ else:
                     dst.write(data);total+=len(data);now=time.monotonic()
                     if now-last>=5:
                         print(f"    Packaging: {total/1024**3:.1f} / {ast.st_size/1024**3:.1f} GiB",file=sys.stderr,flush=True);last=now
-        if os.geteuid()==0: os.chown(tmp,ast.st_uid,ast.st_gid)
-        os.chmod(tmp,stat.S_IMODE(ast.st_mode)&0o640)
+        os.chmod(tmp,0o600)
         with open(tmp,"rb") as f: os.fsync(f.fileno())
         expected=verify(tmp,True)
         if signature(trusted(archive))!=original_sig: stop("Original archive changed; nothing removed.")
         os.link(tmp,bundle)
         syncdir(archive.parent)
         if not os.path.samefile(tmp,bundle): stop("Published ZIP identity differs.")
+        published=trusted(bundle)
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 # ZIP is now verified and durable. Cleanup is allowlisted and repeatable.
@@ -990,6 +1095,22 @@ with zipfile.ZipFile(bundle) as z:
 if present(legacy): trusted(legacy);legacy.unlink()
 syncdir(directory);syncdir(archive.parent)
 archive.unlink();syncdir(archive.parent)
+# Hand over only after verification and privileged cleanup. Pin the final inode.
+if os.geteuid()==0:
+    import pwd
+    uid=os.environ.get("SUDO_UID","")
+    if uid.isdecimal() and int(uid)>0:
+        user=pwd.getpwuid(int(uid))
+        fd=os.open(bundle,os.O_RDONLY|os.O_NOFOLLOW)
+        try:
+            st=os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_ino!=published.st_ino or st.st_dev!=published.st_dev or st.st_size!=published.st_size or st.st_uid!=0:
+                stop("Cannot safely transfer final backup ownership.")
+            os.fchmod(fd,0o600)
+            os.fchown(fd,user.pw_uid,user.pw_gid)
+            os.fsync(fd)
+        finally: os.close(fd)
+        syncdir(bundle.parent)
 print(f"Verified backup package: {bundle} ({bundle.stat().st_size:,} bytes)")
 PYBUNDLE
 }
@@ -1020,9 +1141,14 @@ if [[ ${1:-} == --tidy ]]; then
 fi
 keep=0; dest=''; mode=build; approved=0; source=''; omit=no; plan=0; details=0; pack_approved=0; retry=0; previous=''; retry_delete=0; retry_raw=''; resume_build=0; gpu_policy=auto; gpu_explicit=0
 self=$(realpath -e -- "${BASH_SOURCE[0]}")
+gpu_helper=$(dirname -- "$self")/backends/opencl_zstd.py
+if (( $# == 0 )) && [[ -t 0 ]]; then menu; fi
 while (( $# )); do
   case $1 in
     --help|-h) usage; exit 0;;
+    --menu) [[ $# == 1 && -t 0 ]] || fail '--menu requires a terminal and no other options.'; menu;;
+    --doctor) [[ $# == 1 ]] || fail '--doctor must be used alone.'; doctor; exit 0;;
+    --backup) shift;;
     --version) printf "system-backup %s\n" "$VERSION"; exit 0;;
     --plan) plan=1; shift;;
     --details) details=1; shift;;
@@ -1040,6 +1166,15 @@ while (( $# )); do
     *) [[ $# == 1 ]] || fail 'Specify one image.'; source=$1; mode=pack; break;;
   esac
 done
+if (( EUID == 0 )) && [[ ! ${SUDO_UID:-} =~ ^[1-9][0-9]*$ ]]; then
+  fail 'Start as a normal user. Administrator access is requested only when needed.'
+fi
+if [[ $gpu_policy == setup-opencl ]]; then
+  (( ! retry && ! plan && ! details && ! approved && ! pack_approved && ! keep )) && [[ $mode == build && -z $dest ]] || fail '--gpu setup-opencl must be used alone.'
+  confirm 'Install optional OpenCL Python libraries in your user environment?' || exit 0
+  opencl_setup || fail 'Optional setup failed. CPU backups remain available.'
+  exit 0
+fi
 if [[ $gpu_policy == setup ]]; then
   (( ! retry && ! plan && ! details && ! approved && ! pack_approved && ! keep )) && [[ $mode == build && -z $dest ]] || fail '--gpu setup must be used alone.'
   confirm 'Install optional NVIDIA compression libraries in your user environment (no driver changes)?' || exit 0
@@ -1071,16 +1206,16 @@ level=${IMAGE_PACK_LEVEL:-6}; threads=${IMAGE_PACK_THREADS:-0}; reserve_mib=${IM
 (( 10#$reserve_mib >= 64 )) || fail 'Minimum reserve is 64 MiB.'
 reserve=$((10#$reserve_mib*1024*1024))
 missing=(); packages=()
-required=(zstd sha256sum dd cmp sort stat mktemp realpath flock ln chmod chown sync awk tee rm dirname basename df du numfmt python3 grep mv cp mkdir cat date)
+required=(zstd sha256sum dd cmp sort stat mktemp realpath flock ln chmod chown sync awk tee rm dirname basename df du numfmt python3 grep mv cp mkdir cat date findmnt)
 if [[ $mode == build ]]; then
-  required+=(rsync btrfs mkfs.btrfs sfdisk losetup blkid blockdev chattr dd mount umount mountpoint findmnt lsblk efibootmgr sed find install rmdir tail getent cut tr id)
+  required+=(rsync btrfs mkfs.btrfs sfdisk losetup blkid blockdev chattr dd mount umount mountpoint findmnt lsblk efibootmgr sed find install rmdir tail getent cut tr id truncate chgrp touch swapon)
 fi
 for cmd in "${required[@]}"; do
   command -v "$cmd" >/dev/null && continue
   missing+=("$cmd")
   case $cmd in
     zstd) pkg=zstd;; rsync) pkg=rsync;; btrfs|mkfs.btrfs) pkg=btrfs-progs;; chattr) pkg=e2fsprogs;;
-    flock|sfdisk|losetup|blkid|blockdev|mount|umount|mountpoint|findmnt|lsblk) pkg=util-linux;;
+    flock|sfdisk|losetup|blkid|blockdev|mount|umount|mountpoint|findmnt|lsblk|swapon) pkg=util-linux;;
     efibootmgr) pkg=efibootmgr;; getent) pkg=glibc;; sed) pkg=sed;; find) pkg=findutils;;
     awk) pkg=gawk;; grep) pkg=grep;; python3) pkg=python3;; *) pkg=coreutils;;
   esac
@@ -1135,7 +1270,7 @@ choose_dest() {
     parent=$(dirname -- "$dest")
     [[ -d $parent ]] || fail 'Destination parent does not exist. Mount the intended drive first or create its parent.'
     confirm "Create destination $dest?" || fail 'Destination creation declined.'
-    mkdir -- "$dest" || fail 'Cannot create destination; choose a writable directory.'
+    mkdir -m700 -- "$dest" || fail 'Cannot create destination; choose a writable directory.'
   fi
   [[ -d $dest && -x $dest ]] || fail 'Destination is inaccessible.'
   dest=$(realpath -e -- "$dest")
@@ -1350,17 +1485,24 @@ if (( ! retry && ! plan )); then
 fi
 gpu_offer_setup() {
   (( EUID != 0 && ! approved && ! pack_approved )) && [[ -t 0 && $gpu_policy != none ]] || return 0
-  local stable pci name status uuid available=0 missing=0
+  local stable pci name status uuid available=0 missing=0 opencl_missing=0
   while IFS=$'\t' read -r stable pci name status uuid; do
-    [[ -n $uuid && $uuid != - ]] || continue
     [[ $gpu_policy == auto || $gpu_policy == "$stable" || $gpu_policy == "$pci" ]] || continue
     case $status in
       'nvCOMP candidate'*) available=1;;
       'nvCOMP not available') missing=1;;
+      'OpenCL backend unavailable'|'CUDA device unavailable') opencl_missing=1;;
     esac
   done < <(gpu_inventory)
   if (( missing && ! available )); then
     if confirm 'Install optional NVIDIA compression libraries (no system or driver changes)?'; then gpu_setup || :; fi
+  fi
+  if (( opencl_missing )); then
+    if [[ -f $gpu_helper && ! -x $HOME/.local/share/system-backup/opencl-venv/bin/python ]] && ! python3 -I -c 'import pyopencl' >/dev/null 2>&1; then
+      if confirm 'Install optional OpenCL libraries for AMD/Intel/NVIDIA GPUs?'; then opencl_setup || :; fi
+    else
+      note 'OpenCL runtime/device not available; CPU remains available. Run --gpu setup-opencl for guidance.'
+    fi
   fi
 }
 # Confirm the integrated imaging profile before privileged execution.
@@ -1373,8 +1515,8 @@ if [[ $mode == build ]]; then
     fi
     heading 'Backup options'
     if confirm 'Exclude OneDrive (only if fully synchronized, for all users)?'; then omit=yes; else omit=no; fi
-    note "Press Enter to save in $base/<timestamp>/."
-    choose_dest @image
+    note "Press Enter to save in your private $ownerhome/System-Backups directory."
+    choose_dest "$ownerhome/System-Backups"
     if (( ! gpu_explicit )); then gpu_select; fi
     gpu_offer_setup
     heading 'Ready to create backup'
@@ -1477,13 +1619,11 @@ if [[ ! -e $work && ! -L $work ]]; then mkdir -m700 -- "$work"; fi
   fail 'Untrusted compression workspace; nothing overwritten.'
 
 # Test private-file support before doing expensive work. Never broaden original access.
-# Give the source's group read access only if it already had it and group ownership is retained.
-source_mode=$(stat -c %a -- "$source")
+# Privileged intermediates remain root-owned until final verification and cleanup.
 private_mode=600
-if (( EUID == 0 && (8#$source_mode & 0040) != 0 )); then private_mode=640; fi
 private_file() {
   local f=$1 m
-  if (( EUID == 0 )); then chown --reference="$source" "$f" || fail 'Destination cannot preserve image ownership; choose a Linux filesystem.'; fi
+  [[ $(stat -c %u -- "$f") == "$EUID" ]] || fail 'Destination cannot preserve safe working-file ownership.'
   chmod "$private_mode" "$f" || fail 'Destination cannot preserve private file permissions.'
   m=$(stat -c %a -- "$f"); [[ $m == "$private_mode" ]] || fail 'Destination cannot enforce private file permissions. Use a Linux filesystem or encrypted storage.'
 }
@@ -1502,12 +1642,13 @@ for receipt in BLAKE3SUMS SHA256SUMS; do
   fi
 done
 stage "Checkpointed adaptive compression (zstd maximum level $level, threads $threads)"
-gpu_data=''; gpu_runner='[]'
+gpu_data=''; gpu_runner='[]'; opencl_runner='[]'
 if [[ $gpu_policy != none ]]; then
   gpu_data=$(gpu_inventory) || note 'GPU discovery failed; using CPU.'
   gpu_runner=$(gpu_runtime) || gpu_runner='[]'
+  opencl_runner=$(gpu_runtime opencl) || opencl_runner='[]'
 fi
-python3 - "$source" "$work" "$level" "$threads" "$reserve" "$expected" "$raw_alg" "$gpu_policy" "$gpu_data" "$gpu_runner" <<'PYCHUNKS'
+python3 -I - "$source" "$work" "$level" "$threads" "$reserve" "$expected" "$raw_alg" "$gpu_policy" "$gpu_data" "$gpu_runner" "$opencl_runner" "$gpu_helper" <<'PYCHUNKS'
 import hashlib,json,os,stat,subprocess,sys,shutil,time,threading
 from pathlib import Path
 source,work=map(Path,sys.argv[1:3])
@@ -1516,6 +1657,7 @@ expected=sys.argv[6]
 raw_alg=sys.argv[7]
 gpu_policy,gpu_data=sys.argv[8:10]
 gpu_runner=json.loads(sys.argv[10])
+opencl_runner=json.loads(sys.argv[11]); opencl_helper=sys.argv[12]
 CHUNK=1024**3
 BLOCK=4*1024**2
 statepath=work/"compression.json"
@@ -1620,6 +1762,13 @@ for line in gpu_data.splitlines():
     if len(fields)!=5: continue
     stable,pci,name,status,uid=fields
     if gpu_policy not in ("auto",stable,pci) and gpu_policy.lower() not in (stable.lower(),pci.lower()): continue
+    if status.startswith("OpenCL candidate") and uid.startswith("ocl:") and opencl_runner and shutil.which("timeout"):
+        try:
+            d=json.loads(uid[4:])
+            cmd=["timeout","--kill-after=5s","180s"]+opencl_runner+[opencl_helper,"--encode",d["selector"],d["vendor"],d["name"],d["pci"]]
+            gpu_candidates.append((name+" (OpenCL)",cmd))
+        except (ValueError,KeyError,TypeError): pass
+        continue
     if uid=="-" or not status.startswith("nvCOMP candidate"): continue
     # Mask all other NVIDIA GPUs. UUID remains stable across CUDA numbering changes.
     # Insert CUDA visibility after setpriv's environment reset.
@@ -1662,7 +1811,7 @@ if (size>=64*1024**2 or (gpu_candidates and gpu_policy!="auto" and size>0)) and 
     if "--adapt" in helptext and level>1:
         candidates.append((f"CPU adaptive 1-{level}",["zstd","-T"+str(base_workers),f"--adapt=min=1,max={level}","--check","-c"]))
     for name,cmd in gpu_candidates:
-        candidates.append((f"GPU {name} (nvCOMP, standard Zstd)",cmd))
+        candidates.append((f"GPU {name} (standard Zstd)",cmd))
     best=float("inf"); best_cpu_score=float("inf")
     print("    Benchmarking compression on sampled image data...",flush=True)
     for label,cmd in candidates:
@@ -1903,6 +2052,21 @@ fi
 stage 'Creating self-contained backup package'
 if bundle_metadata "$dir" "$archive" "$bundle_kind"; then
   pack_finished=1
+  if (( keep && EUID == 0 )) && [[ $bundle_kind == system ]]; then
+    python3 -I - "$source" <<'PYOWNER'
+import os,pwd,stat,sys
+uid=int(os.environ["SUDO_UID"])
+user=pwd.getpwuid(uid)
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+try:
+    st=os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0: raise SystemExit("Unsafe raw image ownership transfer")
+    os.fchmod(fd,0o600)
+    os.fchown(fd,user.pw_uid,user.pw_gid)
+    os.fsync(fd)
+finally: os.close(fd)
+PYOWNER
+  fi
   stage 'Backup completed and verified'
   printf 'Backup: %s (%s)\n' "$package" "$(human "$(stat -c %s -- "$package")")"
   note 'Extract the ZIP64 package and read READ-ME-FIRST.txt before restoration.'
