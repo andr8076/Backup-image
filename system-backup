@@ -1,0 +1,1917 @@
+#!/usr/bin/env bash
+# system-backup: self-contained selective disk imaging and verified packaging.
+set -Eeuo pipefail
+umask 077
+export LC_ALL=C
+VERSION=1.7.0
+started=$SECONDS
+heading() {
+  printf '\n'
+  if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
+    printf '\033[1m%s\033[0m\n' "$*"
+  else
+    printf '%s\n' "$*"
+  fi
+}
+row() { printf '  %-16s %s\n' "$1" "$2"; }
+stage() { printf '\n==> %s\n' "$*"; }
+note() { printf '    %s\n' "$*"; }
+elapsed() { local n=$((SECONDS-started)); printf '%02dh %02dm %02ds' "$((n/3600))" "$((n/60%60))" "$((n%60))"; }
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+usage() { cat <<'HELP'
+Usage: system-backup [--keep] [--destination DIRECTORY]
+       system-backup --plan [--details]
+       system-backup --retry
+       system-backup --tidy COMPLETED_BACKUP_DIRECTORY
+       system-backup [--keep] [--destination DIRECTORY] IMAGE
+       system-backup --gpu list | --gpu setup | --help | --version
+No image argument: detect a supported live disk and create a verified compressed clone.
+An IMAGE argument: package an existing raw image without recreating it.
+The integrated imaging profile supports Arch-style GPT/systemd-boot/Btrfs layouts.
+Other layouts are rejected; packaging existing images works on mainstream Linux.
+Prompts before installing dependencies, requesting admin access, and creating a backup.
+On battery-powered machines, requests external power before backup work.
+Uses a temporary systemd sleep/idle inhibitor where available.
+--plan reports the detected layout and storage needs without writing a backup.
+--details displays the full backup scope and disk layout.
+--retry resumes checkpointed recovery imaging or compression, including saved GPU preference.
+--gpu auto benchmarks compatible GPUs against CPU compression (default).
+--gpu none disables GPU compression, including driver/backend probing.
+--gpu list lists GPUs, stable identifiers and backend availability; no backup is started.
+--gpu setup installs optional NVIDIA libraries in an isolated user environment.
+No driver, CUDA toolkit or system Python changes are required.
+--gpu N selects the numbered GPU from that list, or use its PCI address / NVIDIA UUID.
+Explicit selection prefers that GPU if its round-trip test succeeds; CPU remains fallback.
+AMD/Intel GPUs are discovered but have no implemented GPU compression backend.
+Images are selective recovery clones, not forensic byte-for-byte copies.
+Environment: IMAGE_PACK_LEVEL (maximum 1-19, default 6), IMAGE_PACK_THREADS (default 0/all),
+IMAGE_PACK_RESERVE_MIB (default 1024, minimum 64). --keep retains raw image.
+Automatically benchmarks CPU compression and optional NVIDIA nvCOMP.
+Uses BLAKE3 when available, otherwise SHA-256; old checkpoints retain their hash.
+Zstandard archives remain readable with ordinary CPU-based recovery tools.
+Completed backups use one ZIP64 package containing the original Zstandard stream and recovery files.
+--tidy consolidates an already completed backup without recompressing its disk image.
+HELP
+}
+confirm() {
+  local answer
+  [[ -t 0 ]] || fail 'Interactive confirmation requires a terminal.'
+  while :; do
+    printf '%s [y/N] ' "$1" >&2
+    IFS= read -r answer || return 1
+    case ${answer,,} in
+      y|yes|j|ja) return 0;;
+      n|no|nej|'') return 1;;
+      *) printf 'Please enter y or n.\n' >&2;;
+    esac
+  done
+}
+ask() { local answer; printf '%s' "$1" >&2; IFS= read -r answer || fail 'Input cancelled.'; printf '%s' "$answer"; }
+as_admin() { if (( EUID == 0 )); then "$@"; else command -v sudo >/dev/null || fail 'sudo is not available.'; sudo -- "$@"; fi; }
+# Optional acceleration never changes the archive format.
+hash_file() {
+  local alg=$1 file=$2
+  case $alg in
+    blake3) b3sum -- "$file";;
+    sha256) sha256sum -- "$file";;
+    *) fail 'Unknown hash algorithm.';;
+  esac
+}
+preferred_hash() {
+  local result
+  if command -v b3sum >/dev/null && result=$(printf '' | b3sum) &&
+     [[ ${result%% *} == af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262 ]]; then
+    echo blake3
+  else echo sha256; fi
+}
+# Never execute user-installed GPU code as root. The worker receives only pipes.
+gpu_runtime() {
+  python3 -I - <<'PYRUNTIME'
+import json,os,pwd,shutil,sys
+from pathlib import Path
+uid=os.geteuid()
+prefix=[]
+if uid==0 and os.environ.get("SUDO_UID","").isdigit() and int(os.environ["SUDO_UID"])>0:
+    try:
+        user=pwd.getpwuid(int(os.environ["SUDO_UID"]))
+        setpriv=shutil.which("setpriv")
+        if not setpriv: print("[]");raise SystemExit
+        prefix=[setpriv,"--reuid",str(user.pw_uid),"--regid",str(user.pw_gid),"--init-groups","--reset-env","--no-new-privs","--"]
+        home=Path(user.pw_dir)
+    except (KeyError,OSError): print("[]");raise SystemExit
+else:
+    home=Path(pwd.getpwuid(uid).pw_dir)
+candidate=home/".local/share/system-backup/nvcomp-venv/bin/python"
+python=str(candidate) if candidate.is_file() and (uid!=0 or prefix) else sys.executable
+print(json.dumps(prefix+[python,"-I"]))
+PYRUNTIME
+}
+gpu_setup() {
+  (( EUID != 0 )) || { note 'Run GPU setup as your normal user, not with sudo.'; return 1; }
+  local driver major package basepath temporary old
+  driver=$(timeout 8s nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null) || { note 'NVIDIA driver unavailable; CPU remains available.'; return 1; }
+  major=${driver%%.*}
+  [[ $major =~ ^[0-9]+$ ]] || return 1
+  if (( major >= 580 )); then package=nvidia-nvcomp-cu13; else package=nvidia-nvcomp-cu12; fi
+  basepath=$HOME/.local/share/system-backup
+  mkdir -p -- "$basepath" || return 1
+  temporary=$(mktemp -d "$basepath/.nvcomp-install.XXXXXXXX") || return 1
+  if ! python3 -m venv "$temporary" ||
+     ! "$temporary/bin/python" -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple "$package" numpy ||
+     ! "$temporary/bin/python" -I -c 'from nvidia import nvcomp; import numpy'; then
+    rm -rf -- "$temporary"
+    note 'Optional installation failed; CPU remains available.'; return 1
+  fi
+  if [[ -e $basepath/nvcomp-venv ]]; then
+    old=$(mktemp -d "$basepath/.nvcomp-old.XXXXXXXX") || return 1
+    rmdir "$old"
+    mv -T -- "$basepath/nvcomp-venv" "$old" || return 1
+    if ! mv -T -- "$temporary" "$basepath/nvcomp-venv"; then
+      mv -T -- "$old" "$basepath/nvcomp-venv"; return 1
+    fi
+    rm -rf -- "$old"
+  else mv -T -- "$temporary" "$basepath/nvcomp-venv" || return 1; fi
+  note 'Optional NVIDIA libraries installed. GPU compression still requires round-trip validation.'
+}
+# Discover display and compute adapters without requiring a vendor driver.
+# Output rows: stable ID, PCI address, name, backend status, CUDA UUID or "-".
+gpu_inventory() {
+  python3 -I - "$(gpu_runtime)" <<'PYGPU'
+import pathlib,subprocess,re,shutil,sys,json
+runtime=json.loads(sys.argv[1])
+def run(args):
+    try:
+        p=subprocess.run(args,capture_output=True,text=True,timeout=5)
+        return p.stdout if p.returncode==0 else ""
+    except (OSError,subprocess.SubprocessError): return ""
+def pci_id(s):
+    m=re.fullmatch(r"([0-9a-fA-F]{4,8}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])",s)
+    return f"{int(m[1],16):04x}:{m[2].lower()}:{m[3].lower()}.{m[4]}" if m else ""
+names={}
+for line in run(["lspci","-Dnn"]).splitlines():
+    fields=line.split(maxsplit=1)
+    if len(fields)==2 and pci_id(fields[0]):
+        names[pci_id(fields[0])]=fields[1]
+devices={}
+for d in sorted(pathlib.Path("/sys/bus/pci/devices").glob("*")):
+    try:
+        cls=int((d/"class").read_text().strip(),16)
+        vendor=(d/"vendor").read_text().strip()
+        if cls>>16 not in (0x03,0x12): continue
+        if cls>>16==0x12 and vendor not in ("0x10de","0x1002","0x8086"): continue
+        addr=pci_id(d.name)
+        if not addr: continue
+        name=names.get(addr,{"0x10de":"NVIDIA GPU","0x1002":"AMD GPU","0x8086":"Intel GPU"}.get(vendor,"Display/compute adapter"))
+        devices[addr]=[addr,name,vendor,"-"]
+    except (OSError,ValueError): continue
+if any(d[2]=="0x10de" for d in devices.values()) or not devices:
+    for line in run(["nvidia-smi","--query-gpu=uuid,pci.bus_id,name","--format=csv,noheader"]).splitlines():
+        fields=line.split(",",2)
+        if len(fields)!=3: continue
+        uid,addr,name=map(str.strip,fields); addr=pci_id(addr)
+        if not addr or not re.fullmatch(r"GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",uid): continue
+        devices[addr]=[uid,name,"0x10de",uid]
+nvcomp=False
+if any(d[3]!="-" for d in devices.values()):
+    nvcomp=bool(runtime and run(runtime+["-c","from nvidia import nvcomp; import numpy; print('ok')"]).strip()=="ok")
+for addr,(stable,name,vendor,uid) in sorted(devices.items()):
+    if vendor=="0x10de":
+        status="nvCOMP candidate (round-trip required)" if uid!="-" and nvcomp else ("nvCOMP not available" if uid!="-" else "CUDA device unavailable")
+    elif vendor in ("0x1002","0x8086"): status="CPU fallback (GPU backend not implemented)"
+    else: status="CPU fallback (unknown backend)"
+    print("\t".join((stable,addr," ".join(name.split()),status,uid)))
+PYGPU
+}
+gpu_show() {
+  local i=0 stable pci name status uuid
+  if (( ${#gpu_rows[@]} == 0 )); then note 'No GPU adapters detected.'; return; fi
+  for line in "${gpu_rows[@]}"; do
+    IFS=$'\t' read -r stable pci name status uuid <<< "$line"
+    printf '  [%s] %s (%s)\n      %s | ID: %s\n' "$i" "$name" "$pci" "$status" "$stable"
+    i=$((i+1))
+  done
+}
+gpu_valid_policy() {
+  [[ $1 == auto || $1 == none || $1 =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ || $1 =~ ^GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+gpu_normalize() {
+  local value=$1 line stable pci name status uuid n
+  case $value in auto|none) gpu_policy=$value; return;; esac
+  if [[ $value =~ ^[0-9]{1,6}$ ]]; then
+    n=$((10#$value))
+    (( n < ${#gpu_rows[@]} )) || return 1
+    IFS=$'\t' read -r stable pci name status uuid <<< "${gpu_rows[n]}"
+    gpu_policy=$stable; return
+  fi
+  gpu_valid_policy "$value" || return 1
+  for line in "${gpu_rows[@]}"; do
+    IFS=$'\t' read -r stable pci name status uuid <<< "$line"
+    if [[ ${value,,} == "${stable,,}" || ${value,,} == "${pci,,}" ]]; then gpu_policy=$stable; return; fi
+  done
+  # A saved device may be disconnected. Preserve its identity, never choose another.
+  gpu_policy=$value
+}
+gpu_select() {
+  local answer line
+  local -a gpu_rows=()
+  # A deliberate CPU-only request must never touch a vendor driver.
+  [[ $gpu_policy != none ]] || return 0
+  if (( gpu_explicit )) && [[ $gpu_policy == auto ]]; then return 0; fi
+  if (( ! gpu_explicit )) && { (( approved || pack_approved )) || [[ ! -t 0 ]]; }; then return 0; fi
+  mapfile -t gpu_rows < <(gpu_inventory)
+  if (( gpu_explicit )); then
+    gpu_normalize "$gpu_policy" || fail 'Invalid GPU selection. Use --gpu list.'
+    return
+  fi
+  (( ${#gpu_rows[@]} )) || return 0
+  heading 'GPU acceleration'
+  gpu_show
+  note 'Enter a GPU number to prefer it, auto to benchmark, or none for CPU only.'
+  while :; do
+    answer=$(ask 'GPU [auto]: ')
+    if gpu_normalize "${answer:-auto}"; then break; fi
+    note 'Invalid selection. Enter a listed number, auto or none.'
+  done
+}
+# Power detection uses standard Linux power_supply sysfs; no machine-specific names.
+power_state() {
+  local root=${1:-/sys/class/power_supply} d kind scope present status online cap
+  local batteries=0 external=0 charging=0 discharging=0 known=0
+  local -a levels=()
+  for d in "$root"/*; do
+    [[ -r $d/type ]] || continue
+    kind=$(<"$d/type")
+    scope=''; [[ ! -r $d/scope ]] || scope=$(<"$d/scope")
+    [[ $scope != Device ]] || continue
+    if [[ $kind == Battery ]]; then
+      present=1; [[ ! -r $d/present ]] || present=$(<"$d/present")
+      [[ $present != 0 ]] || continue
+      ((batteries+=1))
+      status=''; [[ ! -r $d/status ]] || status=$(<"$d/status")
+      case $status in Charging) charging=1;; Discharging) discharging=1;; esac
+      cap=''; [[ ! -r $d/capacity ]] || cap=$(<"$d/capacity")
+      if [[ $cap =~ ^[0-9]{1,3}$ ]] && (( 10#$cap <= 100 )); then levels+=("${d##*/}: $cap%"); fi
+    elif [[ -r $d/online ]]; then
+      online=$(<"$d/online")
+      case $online in 0) known=1;; 1) known=1; external=1;; esac
+    fi
+  done
+  POWER_LEVELS="${levels[*]}"
+  if (( ! batteries )); then
+    POWER_STATE=no-battery
+  elif (( external && ! discharging )); then
+    POWER_STATE=connected
+  elif (( external && discharging )); then
+    POWER_STATE=weak
+  elif (( discharging || known )); then
+    POWER_STATE=battery
+  elif (( charging )); then
+    POWER_STATE=connected
+  else
+    POWER_STATE=unknown
+  fi
+}
+power_summary() {
+  power_state
+  case $POWER_STATE in
+    no-battery) note 'Power: no system battery detected.';;
+    connected) note "Power: external power connected. ${POWER_LEVELS}";;
+    weak) note "Power: external power detected, but a battery is discharging. ${POWER_LEVELS}";;
+    battery) note "Power: running on battery. ${POWER_LEVELS}";;
+    unknown) note "Power: unable to verify external power. ${POWER_LEVELS}";;
+  esac
+}
+require_power() {
+  local answer
+  while :; do
+    power_summary
+    case $POWER_STATE in
+      no-battery|connected) return 0;;
+      battery|weak)
+        [[ -t 0 ]] || fail 'Connect a suitable charger and retry in a terminal.'
+        printf 'Connect a suitable charger, then press Enter to recheck (or q to cancel): ' >&2
+        IFS= read -r answer || fail 'Power check cancelled.'
+        [[ ${answer,,} != q ]] || fail 'Cancelled before backup work.'
+        ;;
+      unknown)
+        confirm 'Power could not be verified. Continue only if power is reliable?' || fail 'Power check declined.'
+        return 0;;
+    esac
+  done
+}
+# Integrated creator for the known GPT + systemd-boot + Btrfs layout.
+# Intentionally refuses unsupported layouts rather than creating incomplete clones.
+layout() {
+  local r b p n
+  r=$(findmnt -n -o SOURCE /); b=$(findmnt -n -o SOURCE /boot) || fail 'Separate /boot is required for this imaging profile.'
+  [[ $r == /dev/*'[/@]' ]] || fail 'Imaging currently requires Btrfs root subvolume @.'
+  root=${r%\[/@\]}; esp=$b
+  [[ -b $root && -b $esp && $(findmnt -n -o FSTYPE /) == btrfs && $(findmnt -n -o FSTYPE /boot) == vfat ]] || fail 'Expected direct Btrfs root and FAT EFI partitions.'
+  [[ $(findmnt -n -o SOURCE /home) == "$root[/@home]" && $(findmnt -n -o SOURCE /var/log) == "$root[/@log]" && $(findmnt -n -o SOURCE /var/cache/pacman/pkg) == "$root[/@pkg]" ]] || fail 'Unsupported home/log/package-cache layout.'
+  p=$(lsblk -dnro PKNAME "$root"); [[ -n $p && $(lsblk -dnro PKNAME "$esp") == "$p" ]] || fail 'Root and EFI must be on the same physical disk.'
+  disk=/dev/$p; [[ $(lsblk -dnro TYPE "$disk") == disk && $(lsblk -dnro PTTYPE "$disk") == gpt && $(lsblk -dnro LOG-SEC "$disk") == 512 ]] || fail 'Requires a GPT physical disk with 512-byte logical sectors.'
+  n=$(lsblk -nr -o TYPE "$disk" | grep -c '^part$'); [[ $n == 2 ]] || fail 'Additional partitions detected; this profile will not omit them.'
+  [[ $(lsblk -dnro PARTTYPE "$esp" | tr A-F a-f) == c12a7328-f81f-11d2-ba4b-00a0c93ec93b ]] || fail 'Boot partition is not an EFI system partition.'
+  # Do not silently drop extra mounted filesystems with persistent local data.
+  while read -r target source fs; do
+    case $target in /|/boot|/home|/var/log|/var/cache/pacman/pkg|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/tmp|/tmp/*) continue;; esac
+    case $fs in tmpfs|ramfs|autofs) continue;; esac
+    [[ $source == "$root"\[*\] ]] || fail "Additional mounted filesystem at $target; unmount it or back it up separately."
+  done < <(findmnt -rn -o TARGET,SOURCE,FSTYPE)
+  owner=${SUDO_USER:-$(id -un)}
+  [[ $owner != root ]] || fail 'Start as your normal user, without sudo.'
+  ownerhome=$(getent passwd "$owner" | cut -d: -f6); ownergroup=$(id -gn "$owner")
+  [[ $ownerhome == /home/* && -d $ownerhome ]] || fail 'This profile needs a normal user home under /home.'
+  base=$ownerhome/Linux-Recovery
+}
+show_scope_details() {
+  heading 'Included'
+  printf '%s\n' '  GPT partition table and EFI boot files' \
+    '  Operating system, installed software and configuration' \
+    '  All home directories, documents, service data and logs' \
+    '  Steam saves and Proton prefixes, Waydroid and JW Library' \
+    '  Supported systemd subvolumes'
+  heading 'Excluded'
+  printf '%s\n' '  Package download cache, user caches and Trash' \
+    '  Steam common, shadercache, downloading and temp directories' \
+    '  Downloaded Jan GGUF models' \
+    '  Previous recovery folders and this backup staging directory' \
+    '  Old swap contents (recreated empty)' \
+    '  OneDrive only if you explicitly choose to exclude it'
+  heading 'Recovery limitations'
+  printf '%s\n' '  Steam installation folders can also contain local mods or saves.' \
+    '  The archive is not encrypted. Firmware NVRAM and TPM state are not copied.' \
+    '  Close applications that write important data and avoid system updates.' \
+    '  Live snapshots are not guaranteed application-consistent.' \
+    '  The sparse image and compressed archive require temporary disk space.' \
+    '  Final archive size is unknown until compression completes.'
+  heading 'Disk layout'
+  lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS "$disk"
+}
+show_build_plan() {
+  layout
+  local used free minimum size
+  used=$(df -B1 --output=used /home | awk 'NR==2 {print $1}')
+  free=$(avail /home)
+  minimum=$((used+reserve))
+  size=$(lsblk -dnro SIZE "$disk")
+  heading 'SYSTEM BACKUP'
+  printf '  Selective recovery image  |  v%s\n' "$VERSION"
+  heading 'System'
+  row 'Source disk' "$disk ($size)"
+  row 'Layout' 'GPT / EFI / Btrfs'
+  row 'Used space' "$(human "$used")"
+  row 'Free space' "$(human "$free")"
+  row 'Staging minimum' "$(human "$minimum")"
+  heading 'Backup scope'
+  row 'Included' 'System, apps, settings, personal files and boot files'
+  row 'Excluded' 'Caches, game downloads, models, old backups and swap data'
+  row 'OneDrive' 'Included unless you choose otherwise'
+  row 'Staging' "$base"
+  note 'Steam game folders may also contain mods or saves.'
+  note 'Archive is not encrypted. Firmware/TPM state is not copied.'
+  note 'Compression needs extra space; final size is not yet known.'
+  heading 'Preflight'
+  if (( free > minimum )); then
+    row 'Storage' 'OK'
+  else
+    row 'Storage' 'INSUFFICIENT'
+    fail 'Free space first; no image created.'
+  fi
+  row 'Dependencies' 'OK'
+  power_state
+  case $POWER_STATE in
+    no-battery) row 'Power' 'No system battery detected';;
+    connected) row 'Power' "Connected ($POWER_LEVELS)";;
+    battery) row 'Power' "Charger needed ($POWER_LEVELS)";;
+    weak) row 'Power' "Insufficient charging ($POWER_LEVELS)";;
+    unknown) row 'Power' "Unverified ($POWER_LEVELS)";;
+  esac
+  if (( details )); then
+    show_scope_details
+  else
+    note 'Run --plan --details for the full scope and disk layout.'
+  fi
+}
+# Only delete the failed attempt's known diagnostic files, not a subtree,
+# recovery snapshots, or a completed or partial image. The lock is held.
+retry_cleanup_previous() {
+  local f item
+  [[ $retry_delete == 1 ]] || return 0
+  [[ ${previous##*/} =~ ^[0-9]{8}-[0-9]{6}\.[A-Za-z0-9]{8}$ ]] || fail "Invalid previous attempt name."
+  [[ -n $previous && $previous == "$base/"* && ! -L $previous && -d $previous &&
+     $(stat -c %u "$previous") == 0 && ! -e $previous/COMPLETE && ! -e $previous/PACKAGED ]] ||
+    fail 'Previous attempt is no longer safe to clean up.'
+  if mountpoint -q "$previous"; then note "Previous attempt retained: mounted directory."; return 0; fi
+  local -a files=()
+  for f in "$previous"/* "$previous"/.[!.]* "$previous"/..?*; do
+    [[ -e $f || -L $f ]] || continue
+    item=${f##*/}
+    case $item in
+      settings.json|build.log|source-subvolumes.txt|excluded-subvolumes.txt|home-exclusions.txt|packages.txt|explicit-packages.txt|foreign-packages.txt|source-disks.txt|partition-table.sfdisk|uefi-entries.txt|source-kernel-cmdline.txt|image-subvolumes.txt|SHA256SUMS|BLAKE3SUMS|RESTORE.txt) ;;
+      *) note "Previous attempt retained: unexpected file $item"; return 0;;
+    esac
+    [[ -f $f && ! -L $f ]] && ! mountpoint -q "$f" || { note 'Previous attempt retained: unexpected file type.'; return 0; }
+    files+=("$f")
+  done
+  if (( ${#files[@]} )); then rm -- "${files[@]}"; fi
+  rmdir -- "$previous"
+  note 'Previous failed attempt removed. Historical filesystem snapshots were not touched.'
+}
+internal_build() (
+  (( EUID == 0 )) || fail 'Internal creator needs administrator access.'
+  layout
+  local omit=${1:-no}; [[ $omit == yes || $omit == no ]] || fail 'Invalid OneDrive policy.'
+  local saved_dest=${2:?} saved_keep=${3:?} saved_level=${4:?} saved_threads=${5:?} saved_reserve=${6:?}
+  local previous=${7:-} retry_delete=${8:-0} resume_build=${9:-0}
+  local saved_gpu=${10:-auto}
+  gpu_valid_policy "$saved_gpu" || fail 'Invalid saved GPU policy.'
+  local checkpoint_ready=0 phase=none
+  [[ $resume_build == 0 || $resume_build == 1 ]] || fail "Invalid resume policy."
+  [[ $retry_delete == 0 || $retry_delete == 1 ]] || fail "Invalid cleanup policy."
+  # Do not start a second imaging session while an earlier durable imaging
+  # checkpoint owns source snapshots. A fresh attempt would otherwise collide
+  # with the retained snapshots, and might obscure the resumable attempt.
+  if (( ! resume_build )) && [[ -d $base && ! -L $base && $(stat -c %u "$base") == 0 ]]; then
+    local old_attempt marker
+    for old_attempt in "$base"/*; do
+      [[ -d $old_attempt && ! -L $old_attempt && $(stat -c %u "$old_attempt") == 0 &&
+         ${old_attempt##*/} =~ ^[0-9]{8}-[0-9]{6}\.[A-Za-z0-9]{8}$ ]] || continue
+      [[ ! -e $old_attempt/COMPLETE && ! -e $old_attempt/PACKAGED ]] || continue
+      marker=$old_attempt/image-phase
+      if [[ -f $marker && ! -L $marker && $(stat -c %u "$marker") == 0 ]]; then
+        fail "Interrupted imaging checkpoint exists: ${old_attempt##*/}. Run system-backup --retry to resume it; no snapshots or images were removed."
+      fi
+    done
+  fi
+  local used free; used=$(df -B1 --output=used /home | awk 'NR==2 {print $1}'); free=$(df -B1 --output=avail /home | awk 'NR==2 {print $1}')
+  if (( resume_build )); then
+    (( free > 1073741824 )) || fail 'Insufficient space to resume.'
+  else
+    (( free > used + 1073741824 )) || fail 'Insufficient staging space.'
+  fi
+  [[ ! -L $base ]] || fail 'Staging directory cannot be a symbolic link.'
+  install -d -m 750 -o root -g "$ownergroup" "$base"
+  [[ $(stat -c %u "$base") == 0 ]] || fail 'Staging folder must be owned by root.'
+  if (( resume_build )); then
+    [[ $previous == "$base/"* && ${previous##*/} =~ ^[0-9]{8}-[0-9]{6}\.[A-Za-z0-9]{8}$ &&
+       ! -L $previous && -d $previous && $(stat -c %u "$previous") == 0 ]] ||
+      fail 'Untrusted resume attempt.'
+    out=$previous
+  else
+  out=$(mktemp -d -- "$base/$(date +%Y%m%d-%H%M%S).XXXXXXXX")
+  chgrp "$ownergroup" "$out"
+  chmod 750 "$out"
+  # Store the approved plan before any imaging work, never as executable shell.
+  python3 - "$out/settings.json" "$omit" "$saved_dest" "$saved_keep" "$saved_level" "$saved_threads" "$saved_reserve" "$saved_gpu" <<'PYSET'
+import json,subprocess,sys
+from pathlib import Path
+path,omit,dest,keep,level,threads,reserve,gpu=sys.argv[1:]
+filesystem=None if dest=="@image" else subprocess.check_output(
+    ["findmnt","-rn","-T",dest,"-o","SOURCE,FSTYPE,UUID"],text=True).strip()
+Path(path).write_text(json.dumps(dict(schema=1,onedrive=omit,destination=dest,keep=int(keep),
+    level=int(level),threads=int(threads),reserve_mib=int(reserve),gpu=gpu,destination_filesystem=filesystem),indent=2)+"\n")
+PYSET
+  chgrp "$ownergroup" "$out/settings.json"
+  chmod 640 "$out/settings.json"
+  fi
+  exec > >(tee -a "$out/build.log") 2>&1
+  if (( resume_build )); then stage "Resuming recovery image"; else stage "Creating recovery image"; fi
+  note "$out"
+  tmp=$(mktemp -d /run/linux-recovery.XXXXXXXX); src=$tmp/src; dst=$tmp/dst; boot=$tmp/boot; mkdir "$src" "$dst" "$boot"
+  snap=''; rl=''; bl=''; image=''; declare -a snaps=() paths=() labels=()
+  cleanup_build() {
+    local rc=$? safe=1 s
+    set +e
+    [[ ! -f $out/image-phase ]] || checkpoint_ready=1
+    if mountpoint -q "$boot"; then umount "$boot" || safe=0; fi
+    if mountpoint -q "$dst"; then umount "$dst" || safe=0; fi
+    if (( safe )); then
+      [[ -z $bl ]] || losetup -d "$bl" || safe=0
+      [[ -z $rl ]] || losetup -d "$rl" || safe=0
+    fi
+    if (( ! checkpoint_ready && ! resume_build )) && [[ -n $snap ]] && mountpoint -q "$src"; then
+      for s in "${snaps[@]}"; do [[ ! -d $snap/$s ]] || btrfs subvolume delete "$snap/$s"; done
+      rmdir "$snap" 2>/dev/null
+    fi
+    mountpoint -q "$src" && umount "$src"
+    rmdir "$src" "$dst" "$boot" "$tmp" 2>/dev/null
+    if (( rc && safe && ! checkpoint_ready && ! resume_build )) && [[ -n $image && $image == "$out/"*.partial ]]; then rm -f -- "$image"; fi
+    if (( rc )); then
+      # Keep diagnostics readable by the invoking user's primary group, without
+      # exposing any incomplete image or other potentially sensitive artifacts.
+      for s in build.log source-subvolumes.txt excluded-subvolumes.txt; do
+        if [[ -f $out/$s ]]; then
+          chgrp "$ownergroup" "$out/$s"
+          chmod 640 "$out/$s"
+        fi
+      done
+      if (( checkpoint_ready || resume_build )); then
+        echo "Interrupted recovery checkpoints retained. Use --retry. Log: $out/build.log" >&2
+      else
+        echo "Backup failed before checkpoint creation. Check $out/build.log." >&2
+      fi
+    fi
+  }
+  trap cleanup_build EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+  mount -t btrfs -o subvolid=5 "$root" "$src"
+  # Record root-owned checkpoint files. Atomic replacement follows sync of
+  # the image and snapshot metadata. Never source checkpoint text as shell.
+  trusted_checkpoint() {
+    [[ -f $1 && ! -L $1 && $(stat -c %u "$1") == 0 ]] || fail "Untrusted checkpoint: $1"
+    local mode
+    mode=$(stat -c %a "$1")
+    (( (8#$mode & 0022) == 0 )) || fail "Writable checkpoint: $1"
+  }
+  write_phase() {
+    sync -f "$out"
+    printf '%s\n' "$1" > "$out/image-phase.new"
+    sync -f "$out/image-phase.new"
+    mv -T "$out/image-phase.new" "$out/image-phase"
+    sync -f "$out"
+    phase=$1; checkpoint_ready=1
+  }
+  snapshot_identities() {
+    local label uuid gen
+    for label in "${snaps[@]}"; do
+      [[ -d $snap/$label && ! -L $snap/$label ]] || fail "Missing snapshot: $label"
+      [[ $(btrfs property get -ts "$snap/$label" ro) == ro=true ]] || fail "Snapshot not read-only: $label"
+      uuid=$(btrfs subvolume show "$snap/$label" | awk '/^[[:space:]]*UUID:/ {print $2; exit}')
+      gen=$(btrfs subvolume show "$snap/$label" | awk '/^[[:space:]]*Generation:/ {print $2; exit}')
+      [[ -n $uuid && $gen =~ ^[0-9]+$ ]] || fail "Cannot identify snapshot: $label"
+      printf '%s %s %s\n' "$label" "$uuid" "$gen"
+    done
+  }
+  source_geometry() {
+    printf '%s\n' "$(blkid -s UUID -o value "$root")" "$(blkid -s UUID -o value "$esp")" "$(blockdev --getsize64 "$disk")"
+    sfdisk --dump "$disk"
+  }
+  clone_identity() {
+    stat -c '%i:%s' "$image"
+    # GPT headers remain unchanged during filesystem copying.
+    dd if="$image" bs=512 count=34 status=none | sha256sum
+    dd if="$image" bs=512 skip="$((bytes/512-33))" count=33 status=none | sha256sum
+  }
+  if (( ! resume_build )); then
+  btrfs subvolume list "$src" > "$out/source-subvolumes.txt"
+  # Only known live subvolumes. Historical recovery copies require explicit consent.
+  local -a historical=()
+  while IFS= read -r path; do
+    case $path in
+      @|@home|@log|@pkg|@/swap|@/var/lib/portables|@/var/lib/machines) ;;
+      *)
+        if [[ $path =~ ^tablet-shell-recovery-[0-9]{8}-[0-9]{6}/(root|home)$ ]] &&
+           [[ -d $src/$path && ! -L $src/$path ]] &&
+           btrfs subvolume show "$src/$path" >/dev/null 2>&1; then
+          historical+=("$path")
+        elif [[ $path =~ ^\.linux-recovery-([0-9]{8}-[0-9]{6}\.[A-Za-z0-9]{8})/(root|home|log|portables|machines)$ ]]; then
+          fail "Retained recovery snapshot: $path. Run system-backup --retry; if no matching checkpoint exists, inspect it manually. Nothing deleted."
+        else
+          fail "Unrecognized Btrfs subvolume: $path"
+        fi
+        ;;
+    esac
+  done < <(awk -F ' path ' 'NF==2{print $2}' "$out/source-subvolumes.txt")
+  if (( ${#historical[@]} )); then
+    heading 'Historical recovery snapshots'
+    printf '  %s\n' "${historical[@]}"
+    note 'These are separate recovery copies, not the current root/home subvolumes.'
+    note 'They may contain older versions of files; they will not be included in this clone.'
+    note 'The original snapshots will remain untouched on the source disk.'
+    # Reuse consent only when the exact snapshot list was approved previously.
+    if [[ -n $previous && -f $previous/excluded-subvolumes.txt && ! -L $previous/excluded-subvolumes.txt && $(stat -c %u "$previous/excluded-subvolumes.txt") == 0 ]] &&
+       cmp -s <(printf '%s\n' "${historical[@]}" | sort) <(sort "$previous/excluded-subvolumes.txt"); then
+      note 'Reusing previously approved snapshot exclusions.'
+    else
+      confirm 'Exclude these historical recovery snapshots from this backup?' ||
+        fail 'Historical snapshot exclusion declined. No image created.'
+    fi
+    printf '%s\n' "${historical[@]}" > "$out/excluded-subvolumes.txt"
+    chgrp "$ownergroup" "$out/excluded-subvolumes.txt"
+    chmod 640 "$out/excluded-subvolumes.txt"
+  fi
+  # The new plan and all approved snapshot exclusions are now saved.
+  # Remove only the previous diagnostic-only attempt, before expensive imaging.
+  retry_cleanup_previous
+  [[ -d $src/@/swap && $(stat -c %i "$src/@/swap") == 256 && -f /swap/swapfile ]] || fail 'Expected a separate hibernation swap subvolume and file.'
+  [[ $(find "$src/@/swap" -mindepth 1 -maxdepth 1 -printf '%f\n') == swapfile ]] || fail 'Unexpected swap subvolume contents.'
+  snap=$src/.linux-recovery-$(basename "$out"); mkdir "$snap"
+  paths=(@ @home @log); labels=(root home log)
+  for s in portables machines; do if [[ -d $src/@/var/lib/$s && $(stat -c %i "$src/@/var/lib/$s") == 256 ]]; then paths+=("@/var/lib/$s"); labels+=("$s"); fi; done
+  stage "Creating read-only filesystem snapshots"
+  sync
+  for i in "${!paths[@]}"; do snaps+=("${labels[i]}"); btrfs subvolume snapshot -r "$src/${paths[i]}" "$snap/${labels[i]}"; done
+  if command -v pacman >/dev/null; then pacman -Q > "$out/packages.txt"; pacman -Qqe > "$out/explicit-packages.txt"; pacman -Qm > "$out/foreign-packages.txt"; fi
+  lsblk -b -o NAME,SIZE,START,FSTYPE,UUID,PARTUUID,MOUNTPOINTS > "$out/source-disks.txt"
+  sfdisk --dump "$disk" > "$out/partition-table.sfdisk"; efibootmgr -v > "$out/uefi-entries.txt" || true
+  cp /proc/cmdline "$out/source-kernel-cmdline.txt"
+  fi
+  old_uuid=$(blkid -s UUID -o value "$root"); root_partuuid=$(blkid -s PARTUUID -o value "$root")
+  bytes=$(blockdev --getsize64 "$disk"); rstart=$(lsblk -dnro START "$root"); rbytes=$(blockdev --getsize64 "$root"); estart=$(lsblk -dnro START "$esp"); ebytes=$(blockdev --getsize64 "$esp")
+  [[ $rstart =~ ^[0-9]+$ && $estart =~ ^[0-9]+$ && -n $old_uuid && -n $root_partuuid ]] || fail 'Cannot identify partition geometry.'
+  if (( resume_build )); then
+    trusted_checkpoint "$out/image-phase"
+    phase=$(<"$out/image-phase")
+    [[ $phase == copying || $phase == finalizing || $phase == verified ]] || fail 'Unknown image checkpoint phase.'
+    checkpoint_ready=1
+    for s in source-geometry.txt snapshot-identities.txt clone-identity.txt clone-uuid.txt efi.sha256 efi.frozen swap-size; do trusted_checkpoint "$out/$s"; done
+    source_geometry > "$tmp/geometry"
+    cmp -s "$tmp/geometry" "$out/source-geometry.txt" || fail 'Source disk geometry or identity changed.'
+    snap=$src/.linux-recovery-$(basename "$out")
+    [[ -d $snap && ! -L $snap ]] || fail 'Original snapshot set is missing.'
+    while read -r label uuid gen; do
+      case $label in root|home|log|portables|machines) snaps+=("$label");; *) fail 'Unknown saved snapshot label.';; esac
+    done < "$out/snapshot-identities.txt"
+    [[ " ${snaps[*]} " == *" root "* && " ${snaps[*]} " == *" home "* && " ${snaps[*]} " == *" log "* ]] || fail 'Incomplete snapshot set.'
+    snapshot_identities > "$tmp/snapshot-identities"
+    cmp -s "$tmp/snapshot-identities" "$out/snapshot-identities.txt" || fail 'Original snapshot identities changed.'
+    (cd "$out"; sha256sum -c efi.sha256) || fail 'Frozen EFI copy failed verification.'
+    shopt -s nullglob
+    local -a candidates=("$out/"*.img.partial "$out/"*.img)
+    shopt -u nullglob
+    [[ ${#candidates[@]} == 1 ]] || fail 'Expected exactly one checkpointed image.'
+    image=${candidates[0]}
+    trusted_checkpoint "$image"
+    [[ $(stat -c %s "$image") == "$bytes" ]] || fail 'Image size changed.'
+    clone_identity > "$tmp/clone-identity"
+    cmp -s "$tmp/clone-identity" "$out/clone-identity.txt" || fail 'Image identity or GPT headers changed.'
+    if [[ $phase == verified ]]; then
+      trusted_checkpoint "$out/verified-image.txt"
+      [[ $(stat -c '%i:%s:%y' "$image") == "$(<"$out/verified-image.txt")" ]] || fail 'Verified image changed.'
+    else
+      [[ $image == *.img.partial ]] || fail 'Unverified image has unexpected filename.'
+      [[ -z $(losetup -j "$image") ]] || fail 'Image already has an attached loop device; inspect existing mounts.'
+    fi
+    note "Resuming checkpoint: $phase (original snapshot time, not current live files)."
+  else
+  host=$(tr -cd 'A-Za-z0-9._-' </etc/hostname); image=$out/${host:-linux}-recovery.img.partial; touch "$image"; chattr +C "$image"; truncate -s "$bytes" "$image"
+  sfdisk --no-reread --no-tell-kernel "$image" < "$out/partition-table.sfdisk"; sfdisk --verify "$image"
+  fi
+  if [[ $phase != verified ]]; then
+  rl=$(losetup --find --show --offset "$((rstart*512))" --sizelimit "$rbytes" "$image")
+  [[ $(losetup -n -O BACK-FILE "$rl") == "$image" ]] || fail 'Loop device does not map to the image.'
+  if (( ! resume_build )); then mkfs.btrfs -f --nodiscard -d single -m dup "$rl"; fi
+  new_uuid=$(blkid -s UUID -o value "$rl"); [[ -n $new_uuid && $new_uuid != "$old_uuid" ]] || fail 'Invalid clone UUID.'
+  if (( resume_build )); then
+    [[ $new_uuid == "$(<"$out/clone-uuid.txt")" ]] || fail 'Cloned Btrfs identity changed.'
+    # Verify structural integrity before mounting an interrupted image.
+    btrfs check --readonly "$rl"
+  fi
+  mount -t btrfs -o subvolid=5,compress=zstd:3 "$rl" "$dst"
+  if (( ! resume_build )); then
+    for s in @ @home @log @pkg; do btrfs subvolume create "$dst/$s"; done
+    stage "Capturing EFI and persistent imaging checkpoint"
+    sync -f /boot
+    dd if="$esp" of="$out/efi.frozen" bs=4M conv=sparse,fsync status=none
+    [[ $(stat -c %s "$out/efi.frozen") == "$ebytes" ]] || fail 'Incomplete EFI capture.'
+    (cd "$out"; sha256sum efi.frozen > efi.sha256)
+    stat -c %s /swap/swapfile > "$out/swap-size"
+    printf '%s\n' "$new_uuid" > "$out/clone-uuid.txt"
+    source_geometry > "$out/source-geometry.txt"
+    btrfs filesystem sync "$src"
+    snapshot_identities > "$out/snapshot-identities.txt"
+    clone_identity > "$out/clone-identity.txt"
+    btrfs filesystem sync "$dst"
+    write_phase copying
+  else
+    for s in @ @home @log @pkg; do
+      [[ -d $dst/$s && ! -L $dst/$s && $(stat -c %i "$dst/$s") == 256 ]] || fail "Missing clone subvolume: $s"
+    done
+  fi
+  if [[ $phase == copying ]]; then
+  local -a resume_flags=()
+  if (( resume_build )); then resume_flags+=(--checksum --delete-delay); fi
+  stage "Copying operating system and service data"
+  rsync -aHAXSx --partial "${resume_flags[@]}" --numeric-ids --info=stats2,progress2 --exclude='/swap/***' --exclude='/var/lib/portables/***' --exclude='/var/lib/machines/***' "$snap/root/" "$dst/@/"
+  for s in portables machines; do
+    target=$dst/@/var/lib/$s
+    if [[ -d $snap/$s ]]; then
+      if [[ ! -d $target || $(stat -c %i "$target") != 256 ]]; then
+        [[ ! -e $target ]] || rmdir "$target"
+        btrfs subvolume create "$target"
+      fi
+      rsync -aHAXSx --partial "${resume_flags[@]}" --numeric-ids "$snap/$s/" "$target/"
+    elif [[ -d $snap/root/var/lib/$s ]]; then
+      rsync -aHAXSx --partial "${resume_flags[@]}" --numeric-ids "$snap/root/var/lib/$s/" "$target/"
+    fi
+  done
+  cat > "$out/home-exclusions.txt" <<'EXCLUSIONS'
+/*/Linux-Recovery/***
+/*/Surface8076-Recovery/***
+/*/.cache/***
+/*/.local/share/Trash/***
+/*/.local/share/Steam/steamapps/common/***
+/*/.local/share/Steam/steamapps/shadercache/***
+/*/.local/share/Steam/steamapps/downloading/***
+/*/.local/share/Steam/steamapps/temp/***
+/*/.local/share/Jan/models/*.gguf
+EXCLUSIONS
+  [[ $omit == no ]] || printf '/*/OneDrive/***\n' >> "$out/home-exclusions.txt"
+  stage "Copying user data and configuration"
+  rsync -aHAXSx --partial "${resume_flags[@]}" --numeric-ids --info=stats2,progress2 --exclude-from="$out/home-exclusions.txt" "$snap/home/" "$dst/@home/"
+  rsync -aHAXSx --partial "${resume_flags[@]}" --numeric-ids "$snap/log/" "$dst/@log/"
+  btrfs filesystem sync "$dst"
+  write_phase finalizing
+  fi
+  stage "Finalizing cloned configuration"
+  # Refuse external/custom Steam libraries rather than silently omit their games.
+  shopt -s nullglob
+  for h in "$dst/@home/"*; do
+    [[ -d $h && ! -L $h ]] || continue
+    steam=$h/.local/share/Steam/steamapps
+    if [[ -d $steam ]]; then
+      if [[ -f $steam/libraryfolders.vdf ]]; then
+        while IFS= read -r lib; do [[ $lib == "/home/${h##*/}/.local/share/Steam" ]] || fail "Additional Steam library found: $lib"; done < <(awk -F '"' '$2=="path"{print $4}' "$steam/libraryfolders.vdf")
+      fi
+      for f in "$steam"/appmanifest_*.acf; do mv "$f" "$f.recovery-record"; done
+    fi
+    if [[ $omit == yes ]]; then
+      # Do not reuse stale sync state or start an empty sync automatically.
+      od=$h/.config/onedrive
+      if [[ -d $od ]]; then
+        for f in "$od"/items.sqlite3{,-shm,-wal}; do [[ ! -e $f ]] || mv "$f" "$f.recovery-record"; done
+        unit=$h/.config/systemd/user/default.target.wants/onedrive.service
+        [[ ! -L $unit ]] || mv "$unit" "$od/onedrive.service.disabled"
+        install -d -m 700 -o "$(stat -c %u "$h")" -g "$(stat -c %g "$h")" "$h/OneDrive"
+      fi
+    fi
+  done
+  shopt -u nullglob
+  mkdir -p "$dst/@/home" "$dst/@/boot" "$dst/@/var/log" "$dst/@/var/cache/pacman/pkg"
+  if [[ ! -d $dst/@/swap || $(stat -c %i "$dst/@/swap") != 256 ]]; then
+    [[ ! -e $dst/@/swap ]] || rmdir "$dst/@/swap"
+    btrfs subvolume create "$dst/@/swap"
+  fi
+  swap_size=$(<"$out/swap-size")
+  [[ $swap_size =~ ^[0-9]+$ && $swap_size != 0 ]] || fail 'Invalid saved swap size.'
+  if [[ -e $dst/@/swap/swapfile ]]; then
+    [[ -f $dst/@/swap/swapfile && ! -L $dst/@/swap/swapfile ]] || fail 'Unexpected clone swap file.'
+    if [[ $(stat -c %s "$dst/@/swap/swapfile") != "$swap_size" ]] ||
+       ! btrfs inspect-internal map-swapfile -r "$dst/@/swap/swapfile" >/dev/null 2>&1 ||
+       [[ $(blkid -p -s TYPE -o value "$dst/@/swap/swapfile" || true) != swap ]]; then
+      rm -- "$dst/@/swap/swapfile"
+    fi
+  fi
+  [[ -f $dst/@/swap/swapfile ]] || btrfs filesystem mkswapfile --size "$swap_size" "$dst/@/swap/swapfile"
+  resume=$(btrfs inspect-internal map-swapfile -r "$dst/@/swap/swapfile"); [[ $resume =~ ^[0-9]+$ ]] || fail 'Cannot calculate resume offset.'
+  stage "Copying EFI boot partition"
+  # Always recopy the frozen EFI bytes, including zeroes, on finalization retry.
+  dd if="$out/efi.frozen" of="$image" bs=4M oflag=seek_bytes seek="$((estart*512))" conv=notrunc,fsync status=progress
+  bl=$(losetup --find --show --offset "$((estart*512))" --sizelimit "$ebytes" "$image")
+  mount -t vfat -o nosuid,nodev,noexec "$bl" "$boot"
+  [[ -f $boot/EFI/systemd/systemd-bootx64.efi && -d $boot/loader/entries ]] || fail 'Unsupported bootloader; no completed image.'
+  sed -i "s/$old_uuid/$new_uuid/g" "$dst/@/etc/fstab"
+  while IFS= read -r -d '' f; do
+    if grep -Iq . "$f" && grep -qE "$old_uuid|resume_offset=[0-9]+" "$f"; then sed -i "s/$old_uuid/$new_uuid/g; s/resume_offset=[0-9]\+/resume_offset=$resume/g" "$f"; fi
+  done < <(find "$boot/loader" "$dst/@/etc/kernel" -type f -print0)
+  if [[ ! -f $boot/EFI/BOOT/BOOTX64.EFI ]]; then mkdir -p "$boot/EFI/BOOT"; cp "$boot/EFI/systemd/systemd-bootx64.efi" "$boot/EFI/BOOT/BOOTX64.EFI"; fi
+  grep -q "$new_uuid" "$dst/@/etc/fstab"; grep -R -q "root=PARTUUID=$root_partuuid" "$boot/loader/entries"; grep -R -q "resume_offset=$resume" "$boot/loader/entries"
+  test -s "$dst/@/etc/passwd"; test -s "$dst/@/usr/lib/systemd/systemd"
+  btrfs subvolume list "$dst" > "$out/image-subvolumes.txt"
+  stage "Checking cloned filesystems and partition table"
+  sync; btrfs scrub start -B -r "$dst"; umount "$boot"; losetup -d "$bl"; bl=''; umount "$dst"; btrfs check --readonly "$rl"; losetup -d "$rl"; rl=''; sfdisk --verify "$image"
+  stat -c '%i:%s:%y' "$image" > "$out/verified-image.txt"
+  write_phase verified
+  fi
+  final=${image%.partial}
+  if [[ $image != "$final" ]]; then mv "$image" "$final"; fi
+  image=$final
+  local raw_alg raw_manifest
+  raw_alg=$(preferred_hash)
+  if [[ $raw_alg == blake3 ]]; then raw_manifest=BLAKE3SUMS; else raw_manifest=SHA256SUMS; fi
+  stage "Hashing verified raw image ($raw_alg)"
+  cd "$out"
+  if ! hash_file "$raw_alg" "${final##*/}" > "$raw_manifest.new"; then
+    rm -f -- "$raw_manifest.new"
+    raw_alg=sha256; raw_manifest=SHA256SUMS
+    hash_file "$raw_alg" "${final##*/}" > "$raw_manifest.new"
+  fi
+  mv -T -- "$raw_manifest.new" "$raw_manifest"
+  cat > RESTORE.txt <<RESTORE
+Raw GPT disk image of $disk; $bytes bytes, 512-byte logical sectors.
+The archive is NOT encrypted. Keep it private; it contains passwords, keys and private data.
+Copy the archive, checksum and recovery instructions to a separate physical disk BEFORE restoring.
+Boot a Linux live USB in UEFI mode, verify the archive, decompress to a NEW sparse image file,
+and verify the raw $raw_alg checksum ($raw_manifest). Identify the correct unmounted destination disk (at least $bytes bytes).
+Restoration erases the entire target disk. Example ONLY (replace placeholder with verified disk):
+  dd if=${final##*/} of=/dev/REPLACE_WITH_TARGET_DISK bs=16M status=progress conv=fsync
+Never use conv=sparse when writing to a block device. On larger disks repair the backup GPT header.
+EFI fallback is included; firmware NVRAM and TPM state are not copied. Verify Secure Boot and hibernation.
+Steam games and Jan models need downloading. OneDrive excluded: $omit. If excluded, verify cloud contents
+and perform download-only initial sync before re-enabling automatic synchronization.
+Historical recovery snapshots, if explicitly excluded, are listed in excluded-subvolumes.txt.
+Live snapshots are filesystem-consistent, not a guarantee of application consistency.
+The clone has integrity checks; bootability must be verified by a real recovery boot on a spare disk.
+RESTORE
+  # COMPLETE is durable only after the checksum and instructions exist.
+  chgrp -Rh "$ownergroup" "$out"; chmod -R g+rX "$out"
+  sync -f "$out"
+  date -Is > COMPLETE.new; chgrp "$ownergroup" COMPLETE.new; chmod 640 COMPLETE.new
+  sync -f COMPLETE.new; mv -T COMPLETE.new COMPLETE
+  sync -f "$out"
+  # The raw recovery image is now verified. Release our own snapshots only.
+  for s in "${snaps[@]}"; do btrfs subvolume delete "$snap/$s"; done
+  rmdir "$snap"; snap=''; umount "$src"
+  rm -f -- "$out/efi.frozen"
+  sync -f "$out"
+  printf 'COMPLETE: %s\n' "$final"
+)
+
+# Wrap the verified Zstandard stream in ZIP64 (stored, not recompressed).
+# Verify the embedded image against its cryptographic receipt before cleanup.
+bundle_metadata() {
+  python3 -I - "$1" "$2" "${3:-system}" <<'PYBUNDLE'
+import hashlib,os,re,stat,sys,tempfile,zipfile,subprocess,shutil,time
+from pathlib import Path
+directory,archive=map(Path,sys.argv[1:3])
+system=sys.argv[3]=="system"
+def stop(s): raise SystemExit(s)
+def present(p): return p.exists() or p.is_symlink()
+def trusted(p):
+    st=p.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022:
+        stop(f"Untrusted backup file: {p}")
+    return st
+def signature(st): return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+def syncdir(p):
+    fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+if system and (directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid!=os.geteuid()):
+    stop("Untrusted recovery directory.")
+if not archive.name.endswith(".zst"): stop("Expected a Zstandard image.")
+ast=trusted(archive)
+original_sig=signature(ast)
+bundle=archive.with_name(archive.name.removesuffix(".zst").removesuffix(".img")+".backup.zip")
+legacy=archive.with_name(archive.name+".recovery.zip")
+marker=directory/"PACKAGED"
+if system and not any(present(p) for p in (marker,legacy,bundle)):
+    stop("Backup is not marked complete. Nothing changed.")
+allowed="""BLAKE3SUMS SHA256SUMS COMPLETE PACKAGED RESTORE.txt build.log clone-identity.txt
+clone-uuid.txt efi.sha256 excluded-subvolumes.txt explicit-packages.txt foreign-packages.txt
+home-exclusions.txt image-phase image-subvolumes.txt packages.txt partition-table.sfdisk
+settings.json snapshot-identities.txt source-disks.txt source-geometry.txt source-kernel-cmdline.txt
+source-subvolumes.txt swap-size uefi-entries.txt verified-image.txt""".split()
+files={}
+if system:
+    for name in allowed:
+        f=directory/name
+        if present(f): trusted(f);files[name]=f
+for suffix in (".blake3",".sha256",".restore.txt"):
+    f=archive.with_name(archive.name+suffix)
+    if present(f): trusted(f);files[f.name]=f
+checks=[archive.name+x for x in (".blake3",".sha256")]
+required={archive.name+".restore.txt"}|({"PACKAGED","COMPLETE"} if system else set())
+permitted=set(allowed if system else [])|set(checks)|{archive.name+".restore.txt","READ-ME-FIRST.txt"}
+readme=("Self-contained system backup: "+archive.name+"\n\n"
+        "This ZIP64 package contains the original Zstandard-compressed disk image.\n"
+        "Extract into a private directory with enough free space. It is not encrypted.\n"
+        "Read "+archive.name+".restore.txt; check the compressed and restored raw image digests before restoration.\n"
+        "Any checkpoint records are historical, not live recovery checkpoints.\n").encode()
+def digest(stream):
+    h=hashlib.sha256()
+    while data:=stream.read(1024*1024): h.update(data)
+    return h.digest()
+def compare(z,name,path):
+    with path.open("rb") as a,z.open(name) as b:
+        if digest(a)!=digest(b): stop(f"ZIP verification differs: {name}")
+def metadata_names(z):
+    names=z.namelist()
+    if len(names)!=len(set(names)) or set(names)-permitted: stop("Unexpected metadata ZIP member.")
+    if sum(x.file_size for x in z.infolist())>512*1024**2: stop("Metadata exceeds safe migration limit.")
+    if z.testzip() is not None: stop("Legacy metadata ZIP failed integrity verification.")
+    return set(names)-{"READ-ME-FIRST.txt"}
+def receipts(z):
+    names=set(z.namelist())
+    if not required.issubset(names) or not any(c in names for c in checks):
+        stop("Missing recovery files. Nothing removed.")
+    result={}
+    for c in checks:
+        if c in names:
+            receipt=z.read(c).decode("ascii").strip()
+            if not re.fullmatch(r"[a-f0-9]{64}  "+re.escape(archive.name),receipt):
+                stop("Invalid archive checksum receipt.")
+            result[c.rsplit(".",1)[1]]=receipt[:64]
+    return result
+def hash_image(stream,expected,size,progress=False):
+    # Reading a ZIP member to EOF also verifies its ZIP CRC.
+    h=hashlib.sha256() if "sha256" in expected else None
+    proc=None; total=0; last=0
+    try:
+        if "blake3" in expected:
+            if not shutil.which("b3sum"): stop("Install b3sum before consolidating this BLAKE3 backup.")
+            proc=subprocess.Popen(["b3sum"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+        while data:=stream.read(8*1024**2):
+            total+=len(data)
+            if h: h.update(data)
+            if proc: proc.stdin.write(data)
+            now=time.monotonic()
+            if progress and now-last>=5:
+                print(f"    Checking ZIP image: {total/1024**3:.1f} / {size/1024**3:.1f} GiB",file=sys.stderr,flush=True);last=now
+        if total!=size: stop("Embedded image length differs.")
+        if h and h.hexdigest()!=expected["sha256"]: stop("SHA-256 verification failed.")
+        if proc:
+            proc.stdin.close();output=proc.stdout.read()
+            if proc.wait()!=0 or output.decode().split()[0]!=expected["blake3"]:
+                stop("BLAKE3 verification failed.")
+    finally:
+        if proc and proc.poll() is None: proc.kill();proc.wait()
+def verify(path,progress=False):
+    with zipfile.ZipFile(path) as z:
+        names=z.namelist()
+        if len(names)!=len(set(names)) or set(names)-permitted-{archive.name}:
+            stop("Unexpected ZIP member; refusing cleanup.")
+        if z.read("READ-ME-FIRST.txt")!=readme: stop("Invalid recovery README.")
+        info=z.getinfo(archive.name)
+        if info.compress_type!=zipfile.ZIP_STORED or info.file_size!=ast.st_size:
+            stop("Unexpected embedded disk image format or size.")
+        expected=receipts(z)
+        for name,f in files.items(): compare(z,name,f)
+        # Read all small members, even those migrated from a prior metadata ZIP.
+        for n in names:
+            if n!=archive.name:
+                with z.open(n) as f: digest(f)
+        if present(legacy):
+            trusted(legacy)
+            with zipfile.ZipFile(legacy) as old:
+                for n in metadata_names(old):
+                    with old.open(n) as x,z.open(n) as y:
+                        if digest(x)!=digest(y): stop(f"Legacy metadata differs: {n}")
+        with z.open(archive.name) as f: hash_image(f,expected,ast.st_size,progress)
+        return expected
+if present(bundle):
+    trusted(bundle);expected=verify(bundle,True)
+    with archive.open("rb") as f: hash_image(f,expected,ast.st_size)
+else:
+    # Preserve the verified image until the complete new package is durable.
+    free=shutil.disk_usage(archive.parent).free
+    if free<ast.st_size+max(64*1024**2,sum(f.stat().st_size for f in files.values())):
+        stop("Not enough temporary space for ZIP64; existing backup files retained.")
+    fd,tmp=tempfile.mkstemp(prefix=".recovery-package-",suffix=".zip.partial",dir=archive.parent)
+    os.close(fd)
+    try:
+        print("    Creating one ZIP64 package (no image recompression)...",file=sys.stderr,flush=True)
+        with zipfile.ZipFile(tmp,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=6,allowZip64=True) as z:
+            z.writestr("READ-ME-FIRST.txt",readme)
+            if present(legacy):
+                trusted(legacy)
+                with zipfile.ZipFile(legacy) as old:
+                    for n in sorted(metadata_names(old)):
+                        if n in files: compare(old,n,files[n])
+                        else:
+                            with old.open(n) as src,z.open(n,"w",force_zip64=True) as dst: shutil.copyfileobj(src,dst,1024*1024)
+            for name,f in sorted(files.items()): z.write(f,name)
+            receipts(z)
+            info=zipfile.ZipInfo.from_file(archive,arcname=archive.name)
+            info.compress_type=zipfile.ZIP_STORED
+            with archive.open("rb") as src,z.open(info,"w",force_zip64=True) as dst:
+                total=0;last=0
+                while data:=src.read(8*1024**2):
+                    dst.write(data);total+=len(data);now=time.monotonic()
+                    if now-last>=5:
+                        print(f"    Packaging: {total/1024**3:.1f} / {ast.st_size/1024**3:.1f} GiB",file=sys.stderr,flush=True);last=now
+        if os.geteuid()==0: os.chown(tmp,ast.st_uid,ast.st_gid)
+        os.chmod(tmp,stat.S_IMODE(ast.st_mode)&0o640)
+        with open(tmp,"rb") as f: os.fsync(f.fileno())
+        expected=verify(tmp,True)
+        if signature(trusted(archive))!=original_sig: stop("Original archive changed; nothing removed.")
+        os.link(tmp,bundle)
+        syncdir(archive.parent)
+        if not os.path.samefile(tmp,bundle): stop("Published ZIP identity differs.")
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+# ZIP is now verified and durable. Cleanup is allowlisted and repeatable.
+# Archive is removed LAST, so --tidy can resume an interrupted cleanup.
+if signature(trusted(archive))!=original_sig: stop("Original archive changed; nothing removed.")
+with zipfile.ZipFile(bundle) as z:
+    for name,f in sorted(files.items(),key=lambda x:(x[0] in ("COMPLETE","PACKAGED"),x[0]=="PACKAGED")):
+        if name=="PACKAGED" and directory!=archive.parent: continue
+        trusted(f);compare(z,name,f);f.unlink()
+if present(legacy): trusted(legacy);legacy.unlink()
+syncdir(directory);syncdir(archive.parent)
+archive.unlink();syncdir(archive.parent)
+print(f"Verified backup package: {bundle} ({bundle.stat().st_size:,} bytes)")
+PYBUNDLE
+}
+tidy_completed() {
+  local d=$1 self archive
+  self=$(realpath -e -- "${BASH_SOURCE[0]}")
+  [[ -d $d && ! -L $d ]] || fail 'Specify a completed backup directory.'
+  d=$(realpath -e -- "$d")
+  if (( EUID != 0 )); then
+    confirm 'Create and verify one ZIP64 backup, then remove its redundant loose files?' || exit 0
+    as_admin bash "$self" --tidy "$d"
+    return
+  fi
+  local -a archives=()
+  shopt -s nullglob
+  archives=("$d/"*.img.zst)
+  shopt -u nullglob
+  [[ ${#archives[@]} == 1 ]] || fail 'Expected exactly one completed compressed image.'
+  archive=${archives[0]}
+  exec {tidyfd}<"$d"; flock -n "$tidyfd" || fail 'Backup directory is busy.'
+  bundle_metadata "$d" "$archive"
+}
+# Internal entry point is the same script, never an external builder.
+if [[ ${1:-} == --internal-build ]]; then shift; internal_build "$@"; exit $?; fi
+if [[ ${1:-} == --tidy ]]; then
+  [[ $# == 2 ]] || fail '--tidy requires a completed backup directory.'
+  tidy_completed "$2"; exit $?
+fi
+keep=0; dest=''; mode=build; approved=0; source=''; omit=no; plan=0; details=0; pack_approved=0; retry=0; previous=''; retry_delete=0; retry_raw=''; resume_build=0; gpu_policy=auto; gpu_explicit=0
+self=$(realpath -e -- "${BASH_SOURCE[0]}")
+while (( $# )); do
+  case $1 in
+    --help|-h) usage; exit 0;;
+    --version) printf "system-backup %s\n" "$VERSION"; exit 0;;
+    --plan) plan=1; shift;;
+    --details) details=1; shift;;
+    --retry) retry=1; shift;;
+    --gpu)
+      (( $# >= 2 && ! gpu_explicit )) || fail 'Specify --gpu once with auto, none, list, number or ID.'
+      gpu_policy=$2; gpu_explicit=1; shift 2;;
+    --internal-pack-approved) pack_approved=1; shift;;
+    --keep) keep=1; shift;;
+    --destination|-d) (( $# >= 2 )) || fail 'Missing destination.'; dest=$2; shift 2;;
+    --approved) (( EUID == 0 )) || fail 'Internal option requires root.'; approved=1; shift;;
+    --onedrive-policy) (( EUID == 0 && $# >= 2 )) || fail 'Internal option requires root.'; omit=$2; shift 2;;
+    --) shift; [[ $# == 1 ]] || fail 'Specify one image.'; source=$1; mode=pack; break;;
+    -*) fail "Unknown option: $1";;
+    *) [[ $# == 1 ]] || fail 'Specify one image.'; source=$1; mode=pack; break;;
+  esac
+done
+if [[ $gpu_policy == setup ]]; then
+  (( ! retry && ! plan && ! details && ! approved && ! pack_approved && ! keep )) && [[ $mode == build && -z $dest ]] || fail '--gpu setup must be used alone.'
+  confirm 'Install optional NVIDIA compression libraries in your user environment (no driver changes)?' || exit 0
+  gpu_setup || fail 'Optional GPU setup failed. CPU backups remain available.'
+  exit 0
+fi
+if [[ $gpu_policy == list ]]; then
+  (( ! retry && ! plan && ! details && ! approved && ! pack_approved && ! keep )) && [[ $mode == build && -z $dest ]] || fail '--gpu list must be used alone.'
+  command -v python3 >/dev/null || fail 'Python 3 is required for GPU discovery.'
+  gpu_rows=(); mapfile -t gpu_rows < <(gpu_inventory)
+  heading 'GPU devices'; gpu_show
+  note 'GPU numbers are display indices; use stable IDs in automated commands.'
+  exit 0
+fi
+if (( retry && gpu_explicit )); then fail '--retry uses the saved GPU selection.'; fi
+if (( gpu_explicit )) && ! gpu_valid_policy "$gpu_policy" && [[ ! $gpu_policy =~ ^[0-9]{1,6}$ ]]; then
+  fail 'Invalid GPU selection. Use --gpu list.'
+fi
+if (( retry )) && [[ $mode != build || -n $dest || $keep == 1 || $plan == 1 || $details == 1 || $approved == 1 ]]; then
+  fail '--retry must be used alone; settings come from the previous attempt.'
+fi
+if (( pack_approved )) && [[ $mode != pack || -z $dest ]]; then fail "Internal packaging option requires an image and destination."; fi
+if (( plan )) && [[ $mode != build || -n $dest || $keep == 1 ]]; then fail "--plan must be used alone."; fi
+if [[ $mode == pack ]]; then
+  [[ -n $source && -f $source && ! -L $source ]] || fail 'Source must be a regular, non-symlink image.'
+fi
+level=${IMAGE_PACK_LEVEL:-6}; threads=${IMAGE_PACK_THREADS:-0}; reserve_mib=${IMAGE_PACK_RESERVE_MIB:-1024}
+[[ $level =~ ^([1-9]|1[0-9])$ && $threads =~ ^[0-9]+$ && $reserve_mib =~ ^[0-9]{2,6}$ ]] || fail 'Invalid compression or reserve setting.'
+(( 10#$reserve_mib >= 64 )) || fail 'Minimum reserve is 64 MiB.'
+reserve=$((10#$reserve_mib*1024*1024))
+missing=(); packages=()
+required=(zstd sha256sum dd cmp sort stat mktemp realpath flock ln chmod chown sync awk tee rm dirname basename df du numfmt python3 grep mv cp mkdir cat date)
+if [[ $mode == build ]]; then
+  required+=(rsync btrfs mkfs.btrfs sfdisk losetup blkid blockdev chattr dd mount umount mountpoint findmnt lsblk efibootmgr sed find install rmdir tail getent cut tr id)
+fi
+for cmd in "${required[@]}"; do
+  command -v "$cmd" >/dev/null && continue
+  missing+=("$cmd")
+  case $cmd in
+    zstd) pkg=zstd;; rsync) pkg=rsync;; btrfs|mkfs.btrfs) pkg=btrfs-progs;; chattr) pkg=e2fsprogs;;
+    flock|sfdisk|losetup|blkid|blockdev|mount|umount|mountpoint|findmnt|lsblk) pkg=util-linux;;
+    efibootmgr) pkg=efibootmgr;; getent) pkg=glibc;; sed) pkg=sed;; find) pkg=findutils;;
+    awk) pkg=gawk;; grep) pkg=grep;; python3) pkg=python3;; *) pkg=coreutils;;
+  esac
+  found=0; for existing in "${packages[@]}"; do [[ $existing != "$pkg" ]] || found=1; done
+  (( found )) || packages+=("$pkg")
+done
+if (( ${#missing[@]} )); then
+  if command -v pacman >/dev/null; then
+    installer=(pacman -S --needed --noconfirm); for i in "${!packages[@]}"; do [[ ${packages[i]} != python3 ]] || packages[i]=python; done
+  elif command -v apt-get >/dev/null; then installer=(apt-get install -y); for i in "${!packages[@]}"; do [[ ${packages[i]} != glibc ]] || packages[i]=libc-bin; done; if [[ $mode == build ]] && ! command -v sfdisk >/dev/null; then packages+=(fdisk); fi
+  elif command -v dnf >/dev/null; then installer=(dnf install -y)
+  elif command -v zypper >/dev/null; then installer=(zypper --non-interactive install)
+  else fail "Missing tools: ${missing[*]}. No supported package manager found."; fi
+  printf 'Missing tools: %s\nPackages: %s\n' "${missing[*]}" "${packages[*]}"
+  (( ! plan )) || fail "Preflight incomplete; no packages installed."
+  confirm 'Install these packages and continue?' || fail 'Installation declined. No image changed.'
+  as_admin "${installer[@]}" "${packages[@]}" || fail 'Installation failed. No image changed.'
+  for cmd in "${missing[@]}"; do command -v "$cmd" >/dev/null || fail "Dependency still unavailable: $cmd"; done
+fi
+# Optional package: never abort a backup if unavailable or declined.
+if (( ! plan && ! approved && ! pack_approved )) && [[ -t 0 ]] && ! command -v b3sum >/dev/null; then
+  optional_installer=()
+  if command -v pacman >/dev/null; then optional_installer=(pacman -S --needed b3sum)
+  elif command -v apt-get >/dev/null; then optional_installer=(apt-get install b3sum)
+  elif command -v dnf >/dev/null; then optional_installer=(dnf install b3sum)
+  elif command -v zypper >/dev/null; then optional_installer=(zypper install b3sum); fi
+  if (( ${#optional_installer[@]} )); then
+    note 'Optional: BLAKE3 accelerates large-image checksums using CPU SIMD and multiple cores.'
+    if confirm 'Install optional b3sum acceleration?'; then
+      as_admin "${optional_installer[@]}" || note 'Optional installation failed; using SHA-256.'
+    fi
+  fi
+fi
+human() { numfmt --to=iec-i --suffix=B "$1"; }
+avail() { df -B1 --output=avail -- "$1" | awk 'NR==2 {print $1}'; }
+# Expand only a leading ~/; never evaluate user input as shell code.
+expand_path() { case $1 in '~/'*) printf '%s/%s' "${HOME}" "${1:2}";; *) printf '%s' "$1";; esac; }
+choose_dest() {
+  local default=$1 answer parent
+  if [[ -z $dest ]]; then
+    if [[ $default == @image ]]; then
+      answer=$(ask 'Archive destination [Enter = default]: ')
+    else
+      answer=$(ask "Archive destination directory [$default]: ")
+    fi
+    dest=${answer:-$default}
+  fi
+  [[ $dest != @image ]] || return 0
+  dest=$(realpath -m -- "$(expand_path "$dest")")
+  if [[ ! -d $dest ]]; then
+    [[ ! -e $dest && ! -L $dest ]] || fail 'Destination exists and is not a directory.'
+    parent=$(dirname -- "$dest")
+    [[ -d $parent ]] || fail 'Destination parent does not exist. Mount the intended drive first or create its parent.'
+    confirm "Create destination $dest?" || fail 'Destination creation declined.'
+    mkdir -- "$dest" || fail 'Cannot create destination; choose a writable directory.'
+  fi
+  [[ -d $dest && -x $dest ]] || fail 'Destination is inaccessible.'
+  dest=$(realpath -e -- "$dest")
+}
+check_space() {
+  local path=$1 free
+  free=$(avail "$path"); [[ $free =~ ^[0-9]+$ ]] || fail 'Cannot determine available disk space.'
+  printf 'Destination filesystem: '; df -hT -- "$path" | awk 'NR==2 {print $1, $2, "mounted on", $NF}'
+  printf 'Free space: %s; protected headroom: %s\n' "$(human "$free")" "$(human "$reserve")"
+  (( free > reserve )) || fail 'Insufficient free space even for the safety reserve. Choose another destination.'
+}
+valid_source() {
+  [[ -f $source && ! -L $source ]] || fail 'Image missing or not a regular file.'
+  source=$(realpath -e -- "$source"); dir=$(dirname -- "$source"); name=$(basename -- "$source")
+  [[ $name != *$'\n'* && $name != *$'\r'* && $name != *\\* && $name != *"'"* && $name != *.zst && $name != *.partial ]] || fail 'Unsupported, compressed or incomplete image filename.'
+  if [[ -f $dir/build.log && ! -f $dir/COMPLETE ]]; then fail 'Builder has no COMPLETE marker. Image may be incomplete.'; fi
+}
+if (( plan )); then
+  show_build_plan
+  note 'No backup created; no administrator access requested.'
+  exit 0
+fi
+# Acquire one inhibitor around the actual approved work, not while waiting for
+# the charger or reviewing the plan. Carry it across sudo where needed.
+protected_run() {
+  if command -v systemd-inhibit >/dev/null && [[ -d /run/systemd/system ]]; then
+    # Probe the inhibitor with a harmless command before handing it the backup.
+    if systemd-inhibit --what=sleep:idle --mode=block --who=system-backup --why="Creating and verifying recovery image" --no-ask-password /usr/bin/true; then
+      stage 'Sleep protection enabled for this operation'
+      systemd-inhibit --what=sleep:idle --mode=block --who=system-backup --why="Creating and verifying recovery image" -- "$@"
+      return $?
+    fi
+  fi
+  confirm 'Automatic sleep protection is unavailable. Continue only if sleep is disabled?' || fail 'Sleep protection declined.'
+  "$@"
+}
+# Retry selects only a root-owned attempt under the known recovery directory.
+# A previous raw image is never deleted; a completed raw image can be repackaged.
+retry_load() {
+  local data
+  data=$(mktemp)
+  if ! python3 - "$base" "$self" > "$data" <<'PYRETRY'
+import datetime,json,os,re,stat,subprocess,sys
+from pathlib import Path
+base,script=map(Path,sys.argv[1:])
+def stop(message): raise SystemExit(message)
+if not base.is_dir() or base.is_symlink() or base.stat().st_uid!=0:
+    stop("No trusted recovery attempts found.")
+attempts=[]
+for p in base.iterdir():
+    if re.fullmatch(r"[0-9]{8}-[0-9]{6}\.[A-Za-z0-9]{8}",p.name) and not p.is_symlink() and p.is_dir() and p.stat().st_uid==0:
+        attempts.append(p)
+if not attempts: stop("No previous recovery attempt found.")
+attempts.sort(key=lambda x:x.name,reverse=True)
+p=attempts[0]
+def completed(path):
+    if (path/"PACKAGED").exists(): return True
+    # Single-file packages replace loose completion markers after verification.
+    import zipfile
+    for z in path.glob("*.backup.zip"):
+        if z.is_symlink() or not z.is_file() or z.stat().st_uid!=0 or z.stat().st_mode&0o022: continue
+        try:
+            with zipfile.ZipFile(z) as f:
+                names=set(f.namelist())
+                images=[n for n in names if n.endswith(".img.zst")]
+                if "PACKAGED" in names and len(images)==1 and images[0]+".restore.txt" in names and any(images[0]+ext in names for ext in (".blake3",".sha256")):
+                    return True
+        except (OSError,ValueError,zipfile.BadZipFile): pass
+    for z in path.glob("*.img.zst.recovery.zip"):
+        if z.is_symlink() or not z.is_file() or z.stat().st_uid!=0 or z.stat().st_mode&0o022: continue
+        if not z.with_name(z.name.removesuffix(".recovery.zip")).is_file(): continue
+        try:
+            with zipfile.ZipFile(z) as f:
+                if "PACKAGED" in f.namelist() and f.testzip() is None: return True
+        except (OSError,ValueError,zipfile.BadZipFile): pass
+    return False
+if completed(p): stop("The latest attempt completed successfully. Start a new backup normally.")
+def exists(path):
+    return path.exists() or path.is_symlink()
+def diagnostic_only(path):
+    # Skip only attempts that never started durable imaging or packaging.
+    # An ambiguous, damaged, or untrusted checkpoint is not silently bypassed.
+    if any(exists(path/name) for name in ("PACKAGED","COMPLETE","image-phase","image-phase.new","snapshot-identities.txt","clone-identity.txt","efi.frozen")): return False
+    if any(path.glob("*.img")) or any(path.glob("*.partial")) or any(path.glob("*.zst")) or any(path.glob(".system-backup-pack-*")) or any(path.glob(".image-pack.*")): return False
+    return True
+if diagnostic_only(p):
+    for older in attempts[1:]:
+        if completed(older): break
+        if not diagnostic_only(older):
+            print(f"Latest attempt {p.name} stopped before creating a checkpoint; using earlier attempt {older.name}.",file=sys.stderr)
+            p=older
+            break
+receipt=p/"settings.json"
+legacy=False
+if receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_uid==0 and not receipt.stat().st_mode & 0o022:
+    try: settings=json.loads(receipt.read_text())
+    except (OSError,ValueError): stop("Previous settings are unreadable.")
+elif not receipt.exists():
+    # Earlier versions did not write a receipt. Recover ONLY an unambiguous
+    # logged sudo invocation for this script and this attempt's start time.
+    stamp=datetime.datetime.strptime(p.name.split(".")[0],"%Y%m%d-%H%M%S")
+    fmt="%Y-%m-%d %H:%M:%S"
+    args=["journalctl","--no-pager","-o","json","--since",(stamp-datetime.timedelta(seconds=15)).strftime(fmt),
+          "--until",(stamp+datetime.timedelta(seconds=2)).strftime(fmt),"SYSLOG_IDENTIFIER=sudo"]
+    found=[]
+    pattern=r"COMMAND=/usr/bin/env IMAGE_PACK_LEVEL=([0-9]+) IMAGE_PACK_THREADS=([0-9]+) IMAGE_PACK_RESERVE_MIB=([0-9]+) bash "+re.escape(str(script))+r" --approved --destination (@image)( --keep)? --onedrive-policy (yes|no)$"
+    for line in subprocess.check_output(args,text=True).splitlines():
+        try: message=json.loads(line).get("MESSAGE","")
+        except ValueError: continue
+        match=re.search(pattern,message) if isinstance(message,str) else None
+        if match:
+            level,threads,reserve,dest,keep,omit=match.groups()
+            found.append(dict(schema=1,onedrive=omit,destination=dest,keep=int(bool(keep)),level=int(level),threads=int(threads),reserve_mib=int(reserve)))
+    if len(found)!=1: stop("Legacy attempt has no unambiguous saved settings. Start a normal backup once.")
+    settings=found[0];legacy=True
+else: stop("Untrusted previous settings file.")
+try:
+    omit=settings["onedrive"];dest=settings["destination"];keep=settings["keep"]
+    level=settings["level"];threads=settings["threads"];reserve=settings["reserve_mib"]
+    gpu=settings.get("gpu","auto")
+    assert type(gpu) is str and (gpu in ("auto","none") or re.fullmatch(r"(?:[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]|GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",gpu))
+    assert settings["schema"]==1 and omit in ("yes","no")
+    assert type(dest) is str and (dest=="@image" or (os.path.isabs(dest) and "\n" not in dest and "\x00" not in dest))
+    assert type(keep) is int and keep in (0,1)
+    assert type(level) is int and 1<=level<=19
+    assert type(threads) is int and 0<=threads<=9999
+    assert type(reserve) is int and 64<=reserve<=999999
+except (KeyError,TypeError,AssertionError): stop("Invalid saved settings; no backup started.")
+if dest!="@image":
+    if not Path(dest).is_dir() or Path(dest).resolve()!=Path(dest):
+        stop("Previous archive destination is missing or changed; start a normal backup.")
+    filesystem=subprocess.check_output(["findmnt","-rn","-T",dest,"-o","SOURCE,FSTYPE,UUID"],text=True).strip()
+    if not filesystem or filesystem!=settings.get("destination_filesystem"):
+        stop("Previous destination filesystem is no longer verified. Start a normal backup.")
+raws=list(p.glob("*.img"))
+archives=list(p.glob("*.img.zst"))
+if archives: stop("Previous attempt already has an archive. Inspect it instead of overwriting it.")
+if (p/"COMPLETE").exists():
+    if len(raws)!=1 or raws[0].is_symlink() or not raws[0].is_file():
+        stop("Previous image creation completed but the raw image is unavailable. Inspect the attempt manually.")
+    raw=str(raws[0])
+else:
+    raw=""
+resume=False
+if not (p/"COMPLETE").exists():
+    marker=p/"image-phase"
+    if marker.is_file() and not marker.is_symlink() and marker.stat().st_uid==0 and not marker.stat().st_mode&0o022:
+        phase=marker.read_text().strip()
+        partials=list(p.glob("*.img.partial"))
+        if phase not in ("copying","finalizing","verified") or len(raws)+len(partials)!=1:
+            stop("Invalid imaging checkpoint; inspect manually.")
+        if raws and phase!="verified": stop("Unexpected unverified raw image.")
+        resume=True
+    elif raws or list(p.glob("*.partial")):
+        stop("Previous attempt contains uncheckpointed image data. Inspect it manually before retrying.")
+values=[str(p),omit,dest,str(keep),str(level),str(threads),str(reserve),raw,str(int(legacy)),str(int(resume)),gpu]
+for value in values: sys.stdout.buffer.write(value.encode()+b"\0")
+PYRETRY
+  then
+    rm -f -- "$data"
+    fail 'Could not load previous settings.'
+  fi
+  local -a vals=()
+  mapfile -d '' -t vals < "$data"
+  rm -f -- "$data"
+  [[ ${#vals[@]} == 11 ]] || fail 'Invalid retry data.'
+  previous=${vals[0]}; omit=${vals[1]}; dest=${vals[2]}; keep=${vals[3]}
+  level=${vals[4]}; threads=${vals[5]}; reserve_mib=${vals[6]}; retry_raw=${vals[7]}
+  resume_build=${vals[9]}; gpu_policy=${vals[10]}
+  reserve=$((10#$reserve_mib*1024*1024))
+  heading 'RETRY SYSTEM BACKUP'
+  row 'Previous attempt' "${previous##*/}"
+  row 'OneDrive' "$([[ $omit == yes ]] && echo Excluded || echo Included)"
+  row 'Destination' "$([[ $dest == @image ]] && { [[ -z $retry_raw ]] && echo "$base/<timestamp>/" || echo "$previous/"; } || echo "$dest")"
+  row 'Compression' "Zstandard, adaptive up to level $level"
+  row 'Threads' "$([[ $threads == 0 ]] && echo Auto || echo "$threads")"
+  row 'GPU preference' "$gpu_policy"
+  row 'Raw image' "$([[ $keep == 1 ]] && echo Retained || echo 'Removed only after verification')"
+  if [[ ${vals[8]} == 1 ]]; then
+    note 'Recovered settings from the previous administrator command (older script).'
+  fi
+  if [[ -n $retry_raw ]]; then
+    note 'A completed raw image exists. Resuming checkpointed compression; the raw image remains protected.'
+  elif (( resume_build )); then
+    note 'Resuming the existing recovery image and original snapshots. They will not be deleted.'
+  else
+    if confirm 'Delete the previous failed attempt after its settings have been copied?'; then retry_delete=1; fi
+  fi
+}
+if (( retry )); then
+  layout
+  require_power
+  if (( EUID != 0 )); then
+    command -v sudo >/dev/null || fail 'sudo is not available.'
+    protected_run sudo -- bash "$self" --retry
+    exit $?
+  fi
+  exec {buildlock}>/run/system-backup-build.lock
+  flock -n "$buildlock" || fail 'Another system recovery backup is running.'
+  retry_load
+  approved=1
+  if [[ -n $retry_raw ]]; then
+    mode=pack; source=$retry_raw
+    valid_source
+    [[ $dest != @image ]] || dest=$dir
+  fi
+fi
+# Normalize numeric selections before escalation, never after driver numbering changes.
+if (( ! retry && ! plan )); then
+  if (( gpu_explicit )) && [[ $gpu_policy =~ ^[0-9]{1,6}$ ]]; then gpu_select
+  elif (( gpu_explicit )) && ! gpu_valid_policy "$gpu_policy"; then fail 'Invalid GPU policy.'; fi
+fi
+gpu_offer_setup() {
+  (( EUID != 0 && ! approved && ! pack_approved )) && [[ -t 0 && $gpu_policy != none ]] || return 0
+  local stable pci name status uuid available=0 missing=0
+  while IFS=$'\t' read -r stable pci name status uuid; do
+    [[ -n $uuid && $uuid != - ]] || continue
+    [[ $gpu_policy == auto || $gpu_policy == "$stable" || $gpu_policy == "$pci" ]] || continue
+    case $status in
+      'nvCOMP candidate'*) available=1;;
+      'nvCOMP not available') missing=1;;
+    esac
+  done < <(gpu_inventory)
+  if (( missing && ! available )); then
+    if confirm 'Install optional NVIDIA compression libraries (no system or driver changes)?'; then gpu_setup || :; fi
+  fi
+}
+# Confirm the integrated imaging profile before privileged execution.
+if [[ $mode == build ]]; then
+  if (( ! approved )); then
+    show_build_plan
+    if [[ $POWER_STATE != connected && $POWER_STATE != no-battery ]]; then
+      printf '\n'
+      require_power
+    fi
+    heading 'Backup options'
+    if confirm 'Exclude OneDrive (only if fully synchronized, for all users)?'; then omit=yes; else omit=no; fi
+    note "Press Enter to save in $base/<timestamp>/."
+    choose_dest @image
+    if (( ! gpu_explicit )); then gpu_select; fi
+    gpu_offer_setup
+    heading 'Ready to create backup'
+    row 'OneDrive' "$([[ $omit == yes ]] && echo 'Excluded' || echo 'Included')"
+    if [[ $dest == @image ]]; then row 'Destination' "$base/<timestamp>/"; else row 'Destination' "$dest"; check_space "$dest"; fi
+    row 'Compression' "Zstandard, adaptive up to level $level"
+    row 'GPU preference' "$gpu_policy"
+    row 'Raw image' "$([[ $keep == 1 ]] && echo 'Retained' || echo 'Removed only after verification')"
+    row 'Sleep protection' 'Temporary inhibitor (if available)'
+    note 'Keep power connected; close apps and avoid system updates.'
+    confirm 'Create and package this backup?' || fail 'Cancelled. No image created.'
+    require_power
+  fi
+else
+  valid_source
+  if (( ! approved && ! pack_approved )); then
+    printf '\nExisting image: %s\n' "$source"
+    printf '%s\n' 'Includes: every byte in the existing image. Compression does not add or exclude files.'
+    if [[ -r $dir/home-exclusions.txt ]]; then printf '%s\n' 'Recorded home exclusions from its builder:'; cat -- "$dir/home-exclusions.txt"; fi
+    choose_dest "$dir"
+    [[ $dest != @image ]] || dest=$dir
+    if (( ! gpu_explicit )); then gpu_select; fi
+    gpu_offer_setup
+    printf 'Archive destination: %s\nGPU preference: %s\n' "$dest" "$gpu_policy"
+    printf 'Compression: Zstandard, adaptive up to level %s; %s\n' "$level" "$([[ $keep == 1 ]] && echo 'retain raw image' || echo 'remove raw image only after verification')"
+    check_space "$dest"
+    logical=$(stat -c %s -- "$source"); allocated=$(du -B1 -- "$source" | awk 'NR==1 {print $1}')
+    estimate=$((allocated + allocated/10 + 64*1024*1024))
+    printf 'Raw image apparent size: %s; allocated size: %s\n' "$(human "$logical")" "$(human "$allocated")"
+    printf 'Estimated archive working space: %s (approximate; the space guard remains active).\n' "$(human "$estimate")"
+    confirm 'Package this image?' || fail 'Cancelled. No image changed.'
+    require_power
+  fi
+fi
+# Escalate only if needed; the approved plan is carried forward, not repeated.
+if (( EUID != 0 && ! pack_approved )); then
+  need=0
+  if [[ $mode == build ]]; then need=1
+  elif [[ ! -r $source || ! -w $dest ]] || { (( ! keep )) && [[ ! -w $dir ]]; }; then need=1; fi
+  if (( need )); then
+    confirm 'Administrator access is needed for this operation. Continue?' || fail 'Administrator access declined.'
+    self=$(realpath -e -- "${BASH_SOURCE[0]}")
+    args=(--approved --destination "$dest" --gpu "$gpu_policy"); (( ! keep )) || args+=(--keep)
+    if [[ $mode == build ]]; then args+=(--onedrive-policy "$omit"); else args+=(-- "$source"); fi
+    command -v sudo >/dev/null || fail "sudo is not available."
+    protected_run sudo -- env IMAGE_PACK_LEVEL="$level" IMAGE_PACK_THREADS="$threads" IMAGE_PACK_RESERVE_MIB="$reserve_mib" bash "$self" "${args[@]}"
+    exit $?
+  fi
+fi
+# Non-privileged packaging also gets a temporary inhibitor.
+if [[ $mode == pack ]] && (( ! approved && ! pack_approved )); then
+  args=(--internal-pack-approved --destination "$dest" --gpu "$gpu_policy"); (( ! keep )) || args+=(--keep)
+  protected_run env IMAGE_PACK_LEVEL="$level" IMAGE_PACK_THREADS="$threads" IMAGE_PACK_RESERVE_MIB="$reserve_mib" bash "$self" "${args[@]}" -- "$source"
+  exit $?
+fi
+# Recheck power immediately before actual work, including after authentication.
+require_power
+work=''; buildwork=''; pack_finished=0
+cleanup() { local rc=$?; if (( pack_finished )) && [[ -n $work && -d $work ]]; then rm -rf -- "$work"; elif [[ -n $work && -d $work ]]; then note "Compression checkpoints retained: $work" >&2; fi; [[ -z $buildwork || ! -d $buildwork ]] || rm -rf -- "$buildwork"; if (( rc )); then printf '\nStopped (status %s). Any unremoved source image is retained.\n' "$rc" >&2; fi; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+if [[ $mode == build ]]; then
+  (( EUID == 0 )) || fail 'Recovery imaging requires administrator access.'
+  if (( ! retry )); then
+    exec {buildlock}>/run/system-backup-build.lock
+    flock -n "$buildlock" || fail 'Another system recovery backup is running.'
+  fi
+  if [[ $dest != @image ]]; then check_space "$dest"; fi
+  buildwork=$(mktemp -d)
+  bash "$self" --internal-build "$omit" "$dest" "$keep" "$level" "$threads" "$reserve_mib" "$previous" "$retry_delete" "$resume_build" "$gpu_policy" 2>&1 | tee "$buildwork/builder.log"
+  source=$(awk '/^COMPLETE: / {sub(/^COMPLETE: /, ""); p=$0} END {print p}' "$buildwork/builder.log")
+  [[ $source == /* && -f $(dirname -- "$source")/COMPLETE ]] || fail 'Integrated creator did not report a completed image. Nothing removed.'
+  valid_source
+  [[ $dest != @image ]] || dest=$dir
+  stage "Pre-compression power check"
+  require_power
+fi
+[[ -d $dest && -w $dest ]] || fail 'Destination is not writable. Source retained; retry with another directory.'
+archive=$dest/$name.zst; instructions=$archive.restore.txt
+package_name=${name%.img}.backup.zip
+package=$dest/$package_name
+# Lock both the source inode and destination directory for cooperating runs.
+exec {srcfd}<"$source"; flock -n "$srcfd" || fail 'Image is already being processed.'
+exec {lockfd}<"$dest"; flock -n "$lockfd" || fail 'Another image-pack operation is active in the destination.'
+for p in "$archive" "$archive.sha256" "$archive.blake3" "$instructions" "$package"; do [[ ! -e $p && ! -L $p ]] || fail "Output already exists: $p. Choose a different destination; nothing overwritten."; done
+check_space "$dest"
+logical=$(stat -c %s -- "$source"); allocated=$(du -B1 -- "$source" | awk 'NR==1 {print $1}')
+free=$(avail "$dest"); estimate=$((allocated + allocated/10 + 64*1024*1024))
+# Allocated size is a rough heuristic, particularly on compressed filesystems.
+printf 'Raw image apparent size: %s; allocated size: %s\n' "$(human "$logical")" "$(human "$allocated")"
+printf 'Planning estimate for archive working space: %s (not a guarantee).\n' "$(human "$estimate")"
+if (( free - reserve < estimate )); then
+  printf '%s\n' 'WARNING: free space is below the estimate. The original will be retained if the archive cannot fit.' >&2
+  confirm 'Try compression anyway with the free-space guard enabled?' || fail 'Choose another destination and retry.'
+fi
+# Stable private workspace tied to the canonical input path.
+work_id=$(printf '%s' "$source" | sha256sum); work_id=${work_id%% *}
+work=$dest/.system-backup-pack-${work_id:0:24}
+if [[ ! -e $work && ! -L $work ]]; then mkdir -m700 -- "$work"; fi
+[[ -d $work && ! -L $work && $(stat -c %u "$work") == "$EUID" && $(stat -c %a "$work") == 700 ]] ||
+  fail 'Untrusted compression workspace; nothing overwritten.'
+
+# Test private-file support before doing expensive work. Never broaden original access.
+# Give the source's group read access only if it already had it and group ownership is retained.
+source_mode=$(stat -c %a -- "$source")
+private_mode=600
+if (( EUID == 0 && (8#$source_mode & 0040) != 0 )); then private_mode=640; fi
+private_file() {
+  local f=$1 m
+  if (( EUID == 0 )); then chown --reference="$source" "$f" || fail 'Destination cannot preserve image ownership; choose a Linux filesystem.'; fi
+  chmod "$private_mode" "$f" || fail 'Destination cannot preserve private file permissions.'
+  m=$(stat -c %a -- "$f"); [[ $m == "$private_mode" ]] || fail 'Destination cannot enforce private file permissions. Use a Linux filesystem or encrypted storage.'
+}
+: > "$work/permission-test"; private_file "$work/permission-test"; rm -- "$work/permission-test"
+signature() { stat -c '%d:%i:%s:%y:%z' -- "$source"; }
+before=$(signature)
+expected=''; raw_alg=$(preferred_hash)
+for receipt in BLAKE3SUMS SHA256SUMS; do
+  if [[ -f $dir/$receipt ]]; then
+    candidate=$(awk -v n="$name" 'substr($0,67)==n && substr($0,65,2) ~ /^ [ *]$/ {print substr($0,1,64)}' "$dir/$receipt")
+    if [[ -n $candidate ]]; then
+      expected=$candidate
+      if [[ $receipt == BLAKE3SUMS ]]; then raw_alg=blake3; else raw_alg=sha256; fi
+      break
+    fi
+  fi
+done
+stage "Checkpointed adaptive compression (zstd maximum level $level, threads $threads)"
+gpu_data=''; gpu_runner='[]'
+if [[ $gpu_policy != none ]]; then
+  gpu_data=$(gpu_inventory) || note 'GPU discovery failed; using CPU.'
+  gpu_runner=$(gpu_runtime) || gpu_runner='[]'
+fi
+python3 - "$source" "$work" "$level" "$threads" "$reserve" "$expected" "$raw_alg" "$gpu_policy" "$gpu_data" "$gpu_runner" <<'PYCHUNKS'
+import hashlib,json,os,stat,subprocess,sys,shutil,time,threading
+from pathlib import Path
+source,work=map(Path,sys.argv[1:3])
+level,threads,reserve=map(int,sys.argv[3:6])
+expected=sys.argv[6]
+raw_alg=sys.argv[7]
+gpu_policy,gpu_data=sys.argv[8:10]
+gpu_runner=json.loads(sys.argv[10])
+CHUNK=1024**3
+BLOCK=4*1024**2
+statepath=work/"compression.json"
+outpath=work/"archive"
+def stop(message): raise SystemExit(message)
+def identity():
+    st=source.stat()
+    return [subprocess.check_output(["findmnt","-rn","-T",str(source),"-o","FSTYPE,UUID,FSROOT"],text=True).strip(),st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+def syncdir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+def save(state):
+    temp=statepath.with_suffix(".new")
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w") as f:
+        json.dump(state,f);f.flush();os.fsync(f.fileno())
+    os.replace(temp,statepath);syncdir(work)
+def trusted(path):
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022:
+        stop("Untrusted checkpoint: "+str(path))
+def digest_range(f,start,count):
+    h=hashlib.sha256();f.seek(start)
+    while count:
+        b=f.read(min(BLOCK,count))
+        if not b: stop("Checkpoint archive truncated")
+        h.update(b);count-=len(b)
+    return h.hexdigest()
+def capacity(f,needed):
+    st=os.fstatvfs(f.fileno())
+    if st.f_bavail*st.f_frsize < reserve+needed:
+        stop("Insufficient space; completed compression frames retained.")
+ident=identity()
+if statepath.exists() or statepath.is_symlink():
+    trusted(statepath);state=json.loads(statepath.read_text())
+    if state.get("schema")!=1 or state.get("identity")!=ident or state.get("chunk")!=CHUNK or state.get("level")!=level:
+        stop("Source image or compression settings changed; checkpoint retained for review.")
+    receipt_alg=raw_alg
+    raw_alg=state.get("raw_algorithm","sha256")
+    raw=state.get("raw_digest",state.get("raw_sha256"))
+    if expected and (expected!=raw or receipt_alg!=raw_alg): stop("Original checksum changed.")
+    if raw_alg not in ("sha256","blake3"): stop("Unknown checkpoint hash algorithm.")
+    if raw_alg=="blake3" and not shutil.which("b3sum"): stop("Install b3sum to verify this existing BLAKE3 checkpoint.")
+else:
+    if outpath.exists() or outpath.is_symlink(): stop("Archive exists without a checkpoint; inspect it manually.")
+    if expected:
+        if len(expected)!=64 or any(c not in "0123456789abcdef" for c in expected): stop("Invalid original checksum")
+        raw=expected
+        if raw_alg=="blake3" and not shutil.which("b3sum"): stop("Install b3sum to verify the original BLAKE3 receipt.")
+    else:
+        print(f"    Calculating original {raw_alg} (once)",flush=True)
+        if raw_alg=="blake3":
+            try:
+                raw=subprocess.check_output(["b3sum","--",str(source)],text=True).split()[0]
+                if len(raw)!=64 or any(c not in "0123456789abcdef" for c in raw): raise ValueError("Invalid BLAKE3 digest")
+            except (OSError,subprocess.SubprocessError,IndexError,ValueError):
+                print("    BLAKE3 unavailable; using SHA-256.",flush=True)
+                raw_alg="sha256"
+        if raw_alg=="sha256":
+            with source.open("rb") as f: raw=hashlib.file_digest(f,"sha256").hexdigest()
+    if identity()!=ident: stop("Source changed during hashing.")
+    fd=os.open(outpath,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    os.fsync(fd);os.close(fd);syncdir(work)
+    state=dict(schema=1,identity=ident,chunk=CHUNK,level=level,raw_algorithm=raw_alg,raw_digest=raw,frames=[])
+    save(state)
+trusted(outpath)
+size=ident[2]
+# Benchmarks use bounded samples from the actual image, not synthetic zero data.
+# GPU code runs in a separate process: no CUDA dependency in the recovery path.
+gpu_code=r"""
+import sys,subprocess
+from nvidia import nvcomp
+codec=nvcomp.Codec(algorithm="Zstd",bitstream_kind=nvcomp.BitstreamKind.RAW)
+while True:
+    data=sys.stdin.buffer.read(8*1024**2)
+    if not data: break
+    result=codec.encode(nvcomp.as_array(data).cuda())
+    packed=bytes(result.cpu())
+    # Validate each GPU-produced standard frame with the independent CPU decoder.
+    if subprocess.run(["zstd","-dc"],input=packed,capture_output=True,check=True,timeout=30).stdout!=data:
+        raise RuntimeError("GPU frame failed independent CPU round-trip")
+    sys.stdout.buffer.write(packed)
+"""
+cpu_count=len(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else (os.cpu_count() or 1)
+mem=512*1024**2
+try:
+    with open("/proc/meminfo") as f:
+        mem=int(next(line.split()[1] for line in f if line.startswith("MemAvailable:")))*1024
+except (OSError,StopIteration,ValueError): pass
+# Limit automatic worker counts by available RAM; explicitly requested counts are respected.
+max_workers=max(1,min(cpu_count,32,mem//(256*1024**2)))
+base_workers=threads or max(1,min(max_workers,(cpu_count+1)//2))
+fixed=["zstd","-T"+str(base_workers),"-"+str(level),"--check","-c"]
+single=["zstd","-T1","-"+str(level),"--check","-c"]
+basic=["zstd","-1","--check","-c"]
+selected=fixed
+best_cpu=fixed
+gpu_candidates=[]
+for line in gpu_data.splitlines():
+    fields=line.split("\t")
+    if len(fields)!=5: continue
+    stable,pci,name,status,uid=fields
+    if gpu_policy not in ("auto",stable,pci) and gpu_policy.lower() not in (stable.lower(),pci.lower()): continue
+    if uid=="-" or not status.startswith("nvCOMP candidate"): continue
+    # Mask all other NVIDIA GPUs. UUID remains stable across CUDA numbering changes.
+    # Insert CUDA visibility after setpriv's environment reset.
+    if not gpu_runner: continue
+    cmd=["timeout","--kill-after=5s","180s"]+gpu_runner[:-2]+["env","CUDA_VISIBLE_DEVICES="+uid]+gpu_runner[-2:]+["-c",gpu_code]
+    if shutil.which("timeout") and shutil.which("env"):
+        gpu_candidates.append((name,cmd))
+gpu_commands=[cmd for _,cmd in gpu_candidates]
+if gpu_policy=="none": print("    GPU disabled; CPU only.",flush=True)
+elif not gpu_candidates: print(f"    GPU preference {gpu_policy}: no usable GPU compression backend; CPU fallback.",flush=True)
+
+try:
+    helptext=subprocess.check_output(["zstd","--help"],stderr=subprocess.STDOUT,text=True)
+except (OSError,subprocess.SubprocessError): helptext=""
+if (size>=64*1024**2 or (gpu_candidates and gpu_policy!="auto" and size>0)) and sum(f[0] for f in state["frames"])<size:
+    sample_size=max(1,min(8*1024**2,size//3))
+    with source.open("rb") as f:
+        parts=[]
+        for start in (0,(size-sample_size)//2,size-sample_size):
+            f.seek(start);parts.append(f.read(sample_size))
+        sample=b"".join(parts)
+    # Model output cost using a conservative storage estimate, adjusted by a small
+    # actual write+fsync probe on the destination when there is spare space.
+    rate=200*1024**2
+    try:
+        if shutil.disk_usage(work).free>reserve+64*1024**2:
+            import tempfile
+            t=time.monotonic()
+            with tempfile.TemporaryFile(dir=work) as f:
+                # Random data avoids transparent filesystem compression.
+                probe=os.urandom(8*1024**2)
+                t=time.monotonic()
+                f.write(probe);f.flush();os.fsync(f.fileno())
+                rate=max(10*1024**2,len(probe)/max(.001,time.monotonic()-t))
+    except OSError: pass
+    candidates=[]
+    for workers in sorted({base_workers,threads or max_workers}):
+        for lev in sorted({1,min(3,level),level}):
+            candidates.append((f"CPU {workers} workers, level {lev}",["zstd","-T"+str(workers),"-"+str(lev),"--check","-c"]))
+    if "--adapt" in helptext and level>1:
+        candidates.append((f"CPU adaptive 1-{level}",["zstd","-T"+str(base_workers),f"--adapt=min=1,max={level}","--check","-c"]))
+    for name,cmd in gpu_candidates:
+        candidates.append((f"GPU {name} (nvCOMP, standard Zstd)",cmd))
+    best=float("inf"); best_cpu_score=float("inf")
+    print("    Benchmarking compression on sampled image data...",flush=True)
+    for label,cmd in candidates:
+        try:
+            t=time.monotonic()
+            packed=subprocess.run(cmd,input=sample,capture_output=True,check=True,timeout=30).stdout
+            duration=time.monotonic()-t
+            decoded=subprocess.run(["zstd","-dc"],input=packed,capture_output=True,check=True,timeout=30).stdout
+            if decoded!=sample: continue
+            score=max(duration,len(packed)/rate)
+            # Explicit preference is honored whenever that GPU passes validation.
+            if gpu_policy not in ("auto","none") and cmd in gpu_commands: score=-1
+            print(f"      {label}: {len(sample)/max(duration,.001)/1024**2:.0f} MiB/s, {100*len(packed)/len(sample):.1f}% size",flush=True)
+            if cmd not in gpu_commands and score<best_cpu_score:
+                best_cpu_score=score;best_cpu=cmd
+            if score<best:
+                best=score;selected=cmd;selected_label=label
+        except (OSError,subprocess.SubprocessError): continue
+    if best<float("inf"):
+        print("    Selected: "+selected_label+"; "+("GPU" if selected in gpu_commands else "CPU"),flush=True)
+        if gpu_candidates and gpu_policy not in ("auto","none") and selected not in gpu_commands:
+            print("    Preferred GPU failed validation; CPU fallback.",flush=True)
+    del sample,parts
+with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
+    offset=position=0
+    frames=state["frames"]
+    for frame in frames:
+        n,c,h=frame
+        if n!=min(CHUNK,size-offset) or n<=0 or type(c)!=int or c<=0:
+            stop("Invalid checkpoint record")
+        if digest_range(out,position,c)!=h: stop("Saved compression frame failed verification.")
+        offset+=n;position+=c
+    # Discard only bytes after the last durable, verified frame.
+    if out.seek(0,2)<position: stop("Checkpoint archive truncated")
+    out.truncate(position);out.seek(position)
+    if offset: print(f"    Resuming at {offset/1024**3:.1f} GiB / {size/1024**3:.1f} GiB",flush=True)
+    src.seek(offset)
+    while offset<size:
+        if identity()!=ident: stop("Source image changed.")
+        n=min(CHUNK,size-offset)
+        # A temporary raw chunk is avoided: dd streams the exact range to zstd.
+        # 1 GiB and 4 MiB blocks align; the final frame may be shorter.
+        start=offset
+        # Retry an unsuccessful acceleration backend from the last durable
+        # checkpoint. Space errors and filesystem write failures are not hidden.
+        choices=[]
+        for cmd in (selected,best_cpu,fixed,single,basic):
+            if cmd not in choices: choices.append(cmd)
+        for cmd in choices:
+            out.truncate(position);out.seek(position)
+            dd=subprocess.Popen(["dd","if="+str(source),"bs="+str(BLOCK),"skip="+str(start//BLOCK),
+                "count="+str((n+BLOCK-1)//BLOCK),"status=none"],stdout=subprocess.PIPE)
+            z=None
+            h=hashlib.sha256();written=0;ok=False
+            try:
+                z=subprocess.Popen(cmd,stdin=dd.stdout,stdout=subprocess.PIPE)
+                dd.stdout.close()
+                while True:
+                    data=z.stdout.read(BLOCK)
+                    if not data: break
+                    capacity(out,len(data))
+                    view=memoryview(data)
+                    while view:
+                        nwrite=out.write(view)
+                        if not nwrite: stop("Short archive write")
+                        view=view[nwrite:]
+                    h.update(data);written+=len(data)
+                zrc=z.wait();drc=dd.wait()
+                ok=(zrc==0 and drc==0 and written>0)
+            except FileNotFoundError:
+                ok=False
+            finally:
+                for proc in (z,dd):
+                    if proc is not None and proc.poll() is None: proc.kill();proc.wait()
+                if dd.stdout: dd.stdout.close()
+                if z is not None and z.stdout: z.stdout.close()
+            if ok and cmd in gpu_commands:
+                # Independently validate the unprivileged worker's exact frame.
+                out.flush()
+                proc=subprocess.Popen(["zstd","-dc"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+                errors=[]
+                def feed_frame():
+                    try:
+                        with outpath.open("rb") as f:
+                            f.seek(position)
+                            left=written
+                            while left:
+                                data=f.read(min(BLOCK,left))
+                                if not data: raise OSError("Truncated GPU frame")
+                                proc.stdin.write(data);left-=len(data)
+                    except (OSError,ValueError) as e: errors.append(e)
+                    finally:
+                        try: proc.stdin.close()
+                        except OSError as e: errors.append(e)
+                feeder=threading.Thread(target=feed_frame);feeder.start()
+                try:
+                    with source.open("rb") as original:
+                        original.seek(start); left=n
+                        while left:
+                            data=proc.stdout.read(min(BLOCK,left))
+                            if not data or data!=original.read(len(data)):
+                                ok=False;break
+                            left-=len(data)
+                        if left or proc.stdout.read(1): ok=False
+                finally:
+                    if not ok and proc.poll() is None: proc.kill()
+                    proc.stdout.close();feeder.join()
+                    if proc.wait()!=0 or errors: ok=False
+            if ok:
+                selected=cmd
+                break
+            print("    Compression backend failed; retrying this frame with a simpler backend.",flush=True)
+        else: stop("Compression frame failed on all backends.")
+        if identity()!=ident: stop("Source changed during compression.")
+        out.flush();os.fsync(out.fileno())
+        frames.append([n,written,h.hexdigest()]);save(state)
+        offset+=n;position+=written
+        print(f"    {offset/1024**3:6.1f} / {size/1024**3:.1f} GiB  ({100*offset/max(size,1):5.1f}%)",flush=True)
+    if not size and not frames:
+        # Empty standalone images still need a valid Zstandard frame.
+        stop("Empty images are not supported.")
+# Verify compressed output and compute its checksum in a single read pass.
+# Existing SHA-256 checkpoints remain readable; new receipts identify the algorithm.
+(work/"raw.digest").write_text(raw+"\n")
+(work/"raw.algorithm").write_text(raw_alg+"\n")
+PYCHUNKS
+raw=$(cat "$work/raw.digest"); raw_alg=$(cat "$work/raw.algorithm")
+[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+archive_alg=$(preferred_hash)
+manifest=$archive.$archive_alg
+stage "Verifying decompressed contents ($raw_alg) and hashing archive ($archive_alg)"
+# Both hash processes and the CPU decoder run concurrently. Explicitly wait for
+# every process and propagate failures; no unchecked process substitutions.
+verify_archive() {
+python3 - "$work/archive" "$raw_alg" "$archive_alg" "$raw" "$logical" > "$work/verified.digest" <<'PYVERIFY'
+import hashlib,subprocess,sys,threading
+path,raw_alg,archive_alg,expected,size=sys.argv[1:]
+def command(alg):
+    return ["b3sum"] if alg=="blake3" else ["sha256sum"]
+def checked(p):
+    data=p.stdout.read()
+    if p.wait()!=0: raise RuntimeError("Hash or decoder failed")
+    return data.decode().split()[0]
+procs=[]
+try:
+    archive=subprocess.Popen(command(archive_alg),stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(archive)
+    decoder=subprocess.Popen(["zstd","-dc"],stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(decoder)
+    rawhash=subprocess.Popen(command(raw_alg),stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(rawhash)
+    errors=[]; total=[0]
+    def decode():
+        try:
+            while data:=decoder.stdout.read(4*1024**2):
+                total[0]+=len(data)
+                rawhash.stdin.write(data)
+        except Exception as e:
+            errors.append(e)
+            # Unblock the producer if the consumer has failed.
+            if decoder.poll() is None: decoder.kill()
+        finally: rawhash.stdin.close()
+    worker=threading.Thread(target=decode);worker.start()
+    try:
+        with open(path,"rb") as f:
+            while data:=f.read(4*1024**2):
+                archive.stdin.write(data);decoder.stdin.write(data)
+    finally:
+        archive.stdin.close();decoder.stdin.close();worker.join()
+    if errors: raise errors[0]
+    if decoder.wait()!=0 or total[0]!=int(size): raise RuntimeError("Decoded size or stream invalid")
+    if checked(rawhash)!=expected: raise RuntimeError("Decompressed checksum does not match original")
+    print(checked(archive))
+finally:
+    for p in procs:
+        if p.poll() is None: p.kill();p.wait()
+PYVERIFY
+}
+if ! verify_archive; then
+  if [[ $archive_alg == blake3 && $raw_alg == sha256 ]]; then
+    note 'Verification with optional archive BLAKE3 failed; retrying with SHA-256.'
+    archive_alg=sha256; manifest=$archive.sha256
+    verify_archive || fail 'Archive verification failed; source retained.'
+  else fail 'Archive verification failed; source retained.'; fi
+fi
+compressed=$(cat "$work/verified.digest")
+[[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
+[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+if [[ $archive_alg == blake3 ]]; then archive_tool=b3sum; else archive_tool=sha256sum; fi
+if [[ $raw_alg == blake3 ]]; then raw_tool=b3sum; else raw_tool=sha256sum; fi
+# Keep the checksum file strictly compatible with both checksum utilities.
+printf '%s  %s\n' "$compressed" "$name.zst" > "$work/checksum"
+cat > "$work/restore" <<RESTORE
+Verified Zstandard disk image package, created $(date -Is).
+Archive: $name.zst
+Raw image: $name
+Raw $raw_alg: $raw
+Raw byte length: $logical
+
+Verify the archive in its directory: $archive_tool -c '$name.zst.$archive_alg'
+If BLAKE3 is used, install b3sum on the recovery system; GPU tools are never required.
+Decompress to a NEW output file on a filesystem that supports large sparse files:
+  zstd -d --sparse '$name.zst' -o '$name'
+Verify the resulting raw image against the raw $raw_alg above before restoration:
+  $raw_tool -- '$name'
+Do not overwrite a disk containing your only backup. This package is not encrypted.
+A passing checksum is not a successful recovery boot test.
+RESTORE
+if [[ -r $dir/RESTORE.txt ]]; then printf '\n--- Original builder recovery instructions ---\n' >> "$work/restore"; cat -- "$dir/RESTORE.txt" >> "$work/restore"; fi
+# Apply the private ownership and permissions checked before compression.
+for f in archive checksum restore; do private_file "$work/$f"; done
+sync -f "$work/archive"; sync -f "$work/checksum"; sync -f "$work/restore"
+# Publish without overwriting. Hard links preferred; GNU mv -n handles filesystems without them.
+publish() {
+  local from=$1 to=$2
+  [[ ! -e $to && ! -L $to ]] || return 1
+  if ln -T -- "$from" "$to" 2>/dev/null; then return 0; fi
+  mv -n -T -- "$from" "$to" || return 1
+  [[ ! -e $from && -f $to && ! -L $to ]]
+}
+publish "$work/archive" "$archive" || fail 'Cannot publish archive; source retained.'
+publish "$work/checksum" "$manifest" || fail 'Cannot publish checksum; source and verified archive retained.'
+publish "$work/restore" "$instructions" || fail 'Cannot publish recovery instructions; source and verified archive retained.'
+sync -f "$dest"
+# Check the final path again before deleting the original.
+final_hash=$(hash_file "$archive_alg" "$archive"); final_hash=${final_hash%% *}
+[[ $final_hash == "$compressed" ]] || fail 'Published archive checksum differs; source retained.'
+if (( ! keep )); then
+  [[ $(signature) == "$before" ]] || fail 'Source changed before cleanup; source retained.'
+  rm -- "$source"; sync -f "$dir"
+  printf 'Verified. Original raw image removed.\n'
+else printf 'Verified. Original raw image retained.\n'; fi
+if [[ -f $dir/COMPLETE && -f $dir/settings.json && $EUID == 0 ]]; then
+  date -Is > "$dir/PACKAGED"
+  chgrp --reference="$dir/settings.json" "$dir/PACKAGED"
+  chmod 640 "$dir/PACKAGED"
+  sync -f "$dir"
+  bundle_kind=system
+else bundle_kind=image
+fi
+stage 'Creating self-contained backup package'
+if bundle_metadata "$dir" "$archive" "$bundle_kind"; then
+  pack_finished=1
+  stage 'Backup completed and verified'
+  printf 'Backup: %s (%s)\n' "$package" "$(human "$(stat -c %s -- "$package")")"
+  note 'Extract the ZIP64 package and read READ-ME-FIRST.txt before restoration.'
+else
+  pack_finished=1
+  note 'Single-file packaging did not finish. Verified backup data retained.'
+  note "Inspect $dest; use --tidy for completed system backups in their original directory."
+  fail 'Backup compression verified, but final ZIP64 consolidation incomplete.'
+fi
+printf 'Work completed in %s.\n' "$(elapsed)"
+note 'Keep a copy of the archive and recovery instructions on a separate physical disk.'
+note 'The archive is not encrypted. Integrity verification is not a recovery boot test.'

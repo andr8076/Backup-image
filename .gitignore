@@ -1,0 +1,14 @@
+# Backup data and recovery output must never be committed.
+*.img
+*.img.*
+*.backup.zip
+*.recovery.zip
+*.partial
+*.blake3
+*.sha256
+Linux-Recovery/
+.system-backup-pack-*/
+.image-pack.*/
+.recovery-package-*
+*.log
+system-backup.v[0-9]*
