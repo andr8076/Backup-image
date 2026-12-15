@@ -12,3 +12,7 @@ Linux-Recovery/
 .recovery-package-*
 *.log
 system-backup.v[0-9]*
+
+# Python development artifacts
+__pycache__/
+*.pyc

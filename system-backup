@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=1.8.0-dev
+VERSION=1.8.1-dev
 started=$SECONDS
 heading() {
   printf '\n'
@@ -21,21 +21,23 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage() { cat <<'HELP'
 Usage: system-backup [--keep] [--destination DIRECTORY]
        system-backup --plan [--details]
-       system-backup --retry
+       system-backup --retry [--destination DIRECTORY]
        system-backup --tidy COMPLETED_BACKUP_DIRECTORY
        system-backup [--keep] [--destination DIRECTORY] IMAGE
        system-backup --menu | --doctor | --help | --version
        system-backup --gpu list | --gpu setup | --gpu setup-opencl
 No image argument: interactive menu. --backup starts recovery imaging directly.
 An IMAGE argument: package an existing raw image without recreating it.
-The integrated imaging profile supports Arch-style GPT/systemd-boot/Btrfs layouts.
+Integrated live imaging supports selected GPT/UEFI/systemd-boot Btrfs and Ext4 layouts.
+Ext4 requires a separate destination drive and is not an atomic snapshot.
 Other layouts are rejected; packaging existing images works on mainstream Linux.
 Prompts before installing dependencies, requesting admin access, and creating a backup.
 On battery-powered machines, requests external power before backup work.
 Uses a temporary systemd sleep/idle inhibitor where available.
 --plan reports the detected layout and storage needs without writing a backup.
 --details displays the full backup scope and disk layout.
---retry resumes checkpointed recovery imaging or compression, including saved GPU preference.
+--retry resumes checkpointed Btrfs imaging or verified-image compression.
+For Ext4 use --retry --destination DIRECTORY (the original backup destination).
 --gpu auto benchmarks compatible GPUs against CPU compression (default).
 --gpu none disables GPU compression, including driver/backend probing.
 --gpu list lists GPUs, stable identifiers and backend availability; no backup is started.
@@ -197,7 +199,7 @@ doctor() {
     row "${d##*/}" "$vendor"
   done
   note 'Run --gpu list to probe compute backends (may wake discrete GPUs).'
-  note 'Use --plan to check whether the live imaging profile supports this disk layout.'
+  note 'Use --plan to check the detected Ext4 or Btrfs live imaging profile.'
   note 'No packages installed and no disks written.'
 }
 menu() {
@@ -213,7 +215,11 @@ menu() {
       3) image=$(ask 'Path to raw disk image: ')
          if [[ $image == '~/'* ]]; then image=$HOME/${image:2}; fi
          exec bash "$self" -- "$image";;
-      4) exec bash "$self" --retry;;
+      4) if [[ $(findmnt -n -o FSTYPE -M /) == ext4 ]]; then
+           image=$(ask 'Original backup destination directory: ')
+           [[ -n $image ]] || fail 'Specify the original destination.'
+           exec bash "$self" --retry --destination "$image"
+         else exec bash "$self" --retry; fi;;
       5) exec bash "$self" --gpu list;;
       6) exec bash "$self" --doctor;;
       q|quit) exit 0;;
@@ -405,6 +411,8 @@ require_power() {
 # Integrated creator for the known GPT + systemd-boot + Btrfs layout.
 # Intentionally refuses unsupported layouts rather than creating incomplete clones.
 layout() {
+  profile=btrfs
+  if [[ $(findmnt -n -o FSTYPE -M /) == ext4 ]]; then ext4_layout; return; fi
   local r b p n
   r=$(findmnt -n -o SOURCE /); b=$(findmnt -n -o SOURCE /boot) || fail 'Separate /boot is required for this imaging profile.'
   [[ $r == /dev/*'[/@]' ]] || fail 'Imaging currently requires Btrfs root subvolume @.'
@@ -453,6 +461,7 @@ show_scope_details() {
 }
 show_build_plan() {
   layout
+  if [[ $profile == ext4 ]]; then ext4_plan; return; fi
   local used free minimum size
   used=$(df -B1 --output=used /home | awk 'NR==2 {print $1}')
   free=$(avail /home)
@@ -525,6 +534,7 @@ retry_cleanup_previous() {
 internal_build() (
   (( EUID == 0 )) || fail 'Internal creator needs administrator access.'
   layout
+  if [[ $profile == ext4 ]]; then ext4_build "$@"; return; fi
   local omit=${1:-no}; [[ $omit == yes || $omit == no ]] || fail 'Invalid OneDrive policy.'
   local saved_dest=${2:?} saved_keep=${3:?} saved_level=${4:?} saved_threads=${5:?} saved_reserve=${6:?}
   local previous=${7:-} retry_delete=${8:-0} resume_build=${9:-0}
@@ -956,7 +966,7 @@ allowed="""BLAKE3SUMS SHA256SUMS COMPLETE PACKAGED RESTORE.txt build.log clone-i
 clone-uuid.txt efi.sha256 excluded-subvolumes.txt explicit-packages.txt foreign-packages.txt
 home-exclusions.txt image-phase image-subvolumes.txt packages.txt partition-table.sfdisk
 settings.json snapshot-identities.txt source-disks.txt source-geometry.txt source-kernel-cmdline.txt
-source-subvolumes.txt swap-size uefi-entries.txt verified-image.txt""".split()
+source-subvolumes.txt swap-size uefi-entries.txt verified-image.txt excluded-mounts.txt filesystem-check.txt""".split()
 files={}
 if system:
     for name in allowed:
@@ -1133,6 +1143,10 @@ tidy_completed() {
   exec {tidyfd}<"$d"; flock -n "$tidyfd" || fail 'Backup directory is busy.'
   bundle_metadata "$d" "$archive"
 }
+# Load profile functions before the internal entry point.
+profile_module=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/profiles/ext4.sh
+[[ -r $profile_module ]] || fail 'Ext4 profile module missing; clone the complete repository.'
+source "$profile_module"
 # Internal entry point is the same script, never an external builder.
 if [[ ${1:-} == --internal-build ]]; then shift; internal_build "$@"; exit $?; fi
 if [[ ${1:-} == --tidy ]]; then
@@ -1193,8 +1207,8 @@ if (( retry && gpu_explicit )); then fail '--retry uses the saved GPU selection.
 if (( gpu_explicit )) && ! gpu_valid_policy "$gpu_policy" && [[ ! $gpu_policy =~ ^[0-9]{1,6}$ ]]; then
   fail 'Invalid GPU selection. Use --gpu list.'
 fi
-if (( retry )) && [[ $mode != build || -n $dest || $keep == 1 || $plan == 1 || $details == 1 || $approved == 1 ]]; then
-  fail '--retry must be used alone; settings come from the previous attempt.'
+if (( retry )) && [[ $mode != build || $keep == 1 || $plan == 1 || $details == 1 || $approved == 1 ]]; then
+  fail '--retry accepts only an Ext4 destination; settings come from the previous attempt.'
 fi
 if (( pack_approved )) && [[ $mode != pack || -z $dest ]]; then fail "Internal packaging option requires an image and destination."; fi
 if (( plan )) && [[ $mode != build || -n $dest || $keep == 1 ]]; then fail "--plan must be used alone."; fi
@@ -1208,14 +1222,19 @@ reserve=$((10#$reserve_mib*1024*1024))
 missing=(); packages=()
 required=(zstd sha256sum dd cmp sort stat mktemp realpath flock ln chmod chown sync awk tee rm dirname basename df du numfmt python3 grep mv cp mkdir cat date findmnt)
 if [[ $mode == build ]]; then
-  required+=(rsync btrfs mkfs.btrfs sfdisk losetup blkid blockdev chattr dd mount umount mountpoint findmnt lsblk efibootmgr sed find install rmdir tail getent cut tr id truncate chgrp touch swapon)
+  required+=(rsync sfdisk losetup blkid blockdev dd mount umount mountpoint findmnt lsblk sed find install rmdir tail getent cut tr id truncate chgrp touch swapon)
+  if [[ $(findmnt -n -o FSTYPE -M / 2>/dev/null || :) == ext4 ]]; then
+    required+=(mkfs.ext4 e2fsck fsck.fat uuidgen unshare)
+  else
+    required+=(btrfs mkfs.btrfs chattr efibootmgr)
+  fi
 fi
 for cmd in "${required[@]}"; do
   command -v "$cmd" >/dev/null && continue
   missing+=("$cmd")
   case $cmd in
-    zstd) pkg=zstd;; rsync) pkg=rsync;; btrfs|mkfs.btrfs) pkg=btrfs-progs;; chattr) pkg=e2fsprogs;;
-    flock|sfdisk|losetup|blkid|blockdev|mount|umount|mountpoint|findmnt|lsblk|swapon) pkg=util-linux;;
+    zstd) pkg=zstd;; rsync) pkg=rsync;; btrfs|mkfs.btrfs) pkg=btrfs-progs;; chattr|mkfs.ext4|e2fsck) pkg=e2fsprogs;; fsck.fat) pkg=dosfstools;; uuidgen) pkg=util-linux;;
+    flock|sfdisk|losetup|blkid|blockdev|mount|umount|mountpoint|findmnt|lsblk|swapon|unshare) pkg=util-linux;;
     efibootmgr) pkg=efibootmgr;; getent) pkg=glibc;; sed) pkg=sed;; find) pkg=findutils;;
     awk) pkg=gawk;; grep) pkg=grep;; python3) pkg=python3;; *) pkg=coreutils;;
   esac
@@ -1225,7 +1244,7 @@ done
 if (( ${#missing[@]} )); then
   if command -v pacman >/dev/null; then
     installer=(pacman -S --needed --noconfirm); for i in "${!packages[@]}"; do [[ ${packages[i]} != python3 ]] || packages[i]=python; done
-  elif command -v apt-get >/dev/null; then installer=(apt-get install -y); for i in "${!packages[@]}"; do [[ ${packages[i]} != glibc ]] || packages[i]=libc-bin; done; if [[ $mode == build ]] && ! command -v sfdisk >/dev/null; then packages+=(fdisk); fi
+  elif command -v apt-get >/dev/null; then installer=(apt-get install -y); for i in "${!packages[@]}"; do [[ ${packages[i]} != glibc ]] || packages[i]=libc-bin; done; if [[ $mode == build ]] && ! command -v sfdisk >/dev/null; then packages+=(fdisk); fi; if [[ $mode == build ]] && ! command -v uuidgen >/dev/null && [[ $(findmnt -n -o FSTYPE -M /) == ext4 ]]; then packages+=(uuid-runtime); fi
   elif command -v dnf >/dev/null; then installer=(dnf install -y)
   elif command -v zypper >/dev/null; then installer=(zypper --non-interactive install)
   else fail "Missing tools: ${missing[*]}. No supported package manager found."; fi
@@ -1462,15 +1481,21 @@ PYRETRY
 }
 if (( retry )); then
   layout
+  if [[ $profile == ext4 ]]; then
+    [[ -n $dest ]] || fail 'Ext4 retry needs --destination DIRECTORY (the original backup destination).'
+    dest=$(realpath -e -- "$(expand_path "$dest")") || fail 'Original destination is missing.'
+    ext4_destination "$dest"
+  elif [[ -n $dest ]]; then fail 'Btrfs retry uses its saved destination.'; fi
   require_power
   if (( EUID != 0 )); then
     command -v sudo >/dev/null || fail 'sudo is not available.'
-    protected_run sudo -- bash "$self" --retry
+    if [[ $profile == ext4 ]]; then protected_run sudo -- bash "$self" --retry --destination "$dest"; else protected_run sudo -- bash "$self" --retry; fi
     exit $?
   fi
   exec {buildlock}>/run/system-backup-build.lock
   flock -n "$buildlock" || fail 'Another system recovery backup is running.'
   retry_load
+  if [[ $profile == ext4 && -z $retry_raw ]]; then fail 'No verified Ext4 raw image to resume. Start a new backup.'; fi
   approved=1
   if [[ -n $retry_raw ]]; then
     mode=pack; source=$retry_raw
@@ -1514,9 +1539,18 @@ if [[ $mode == build ]]; then
       require_power
     fi
     heading 'Backup options'
-    if confirm 'Exclude OneDrive (only if fully synchronized, for all users)?'; then omit=yes; else omit=no; fi
-    note "Press Enter to save in your private $ownerhome/System-Backups directory."
-    choose_dest "$ownerhome/System-Backups"
+    if [[ $profile == ext4 ]]; then
+      omit=no
+      confirm 'Proceed with a live, non-atomic copy of the system disk only (all other drives excluded)?' || fail 'Cancelled before imaging.'
+      [[ -n $dest || -n $ext4_default ]] || fail 'No suitable separate destination; specify --destination DIRECTORY.'
+      choose_dest "$ext4_default"
+      ext4_destination "$dest"
+      (( $(avail "$dest") > $(ext4_minimum) )) || fail 'Destination has insufficient conservative staging space. Choose a larger separate drive.'
+    else
+      if confirm 'Exclude OneDrive (only if fully synchronized, for all users)?'; then omit=yes; else omit=no; fi
+      note "Press Enter to save in your private $ownerhome/System-Backups directory."
+      choose_dest "$ownerhome/System-Backups"
+    fi
     if (( ! gpu_explicit )); then gpu_select; fi
     gpu_offer_setup
     heading 'Ready to create backup'
@@ -1585,7 +1619,12 @@ if [[ $mode == build ]]; then
   fi
   if [[ $dest != @image ]]; then check_space "$dest"; fi
   buildwork=$(mktemp -d)
-  bash "$self" --internal-build "$omit" "$dest" "$keep" "$level" "$threads" "$reserve_mib" "$previous" "$retry_delete" "$resume_build" "$gpu_policy" 2>&1 | tee "$buildwork/builder.log"
+  builder=(bash "$self" --internal-build "$omit" "$dest" "$keep" "$level" "$threads" "$reserve_mib" "$previous" "$retry_delete" "$resume_build" "$gpu_policy")
+  if [[ $(findmnt -n -o FSTYPE -M /) == ext4 ]]; then
+    unshare --mount --propagation private -- "${builder[@]}" 2>&1 | tee "$buildwork/builder.log"
+  else
+    "${builder[@]}" 2>&1 | tee "$buildwork/builder.log"
+  fi
   source=$(awk '/^COMPLETE: / {sub(/^COMPLETE: /, ""); p=$0} END {print p}' "$buildwork/builder.log")
   [[ $source == /* && -f $(dirname -- "$source")/COMPLETE ]] || fail 'Integrated creator did not report a completed image. Nothing removed.'
   valid_source

@@ -1,6 +1,6 @@
 # System Backup (Backup-image)
 
-Development version 1.8.0. Linux selective recovery imaging and verified packaging of existing raw disk images.
+Development version 1.8.1. Linux selective recovery imaging and verified packaging of existing raw disk images.
 
 ## Getting started
 
@@ -18,7 +18,8 @@ On an interactive terminal the script opens a menu. Run it as your normal user; 
 | `./system-backup --plan --details` | Preview the supported live imaging profile and exclusions |
 | `./system-backup --backup` | Start recovery imaging directly |
 | `./system-backup --keep -- /path/to/disk.img` | Package an existing image, keeping the source |
-| `./system-backup --retry` | Resume the saved recovery or compression attempt |
+| `./system-backup --retry` | Resume Btrfs recovery or compression |
+| `./system-backup --retry --destination DIRECTORY` | Resume compression of a verified Ext4 raw image |
 | `./system-backup --gpu list` | Probe GPU availability and stable PCI IDs |
 | `./system-backup --gpu setup` | Install optional NVIDIA nvCOMP libraries |
 | `./system-backup --gpu setup-opencl` | Install optional OpenCL Python libraries |
@@ -34,14 +35,26 @@ On an interactive terminal the script opens a menu. Run it as your normal user; 
 
 ## Output and safety
 
-New live imaging runs default to `~/System-Backups`, with unique timestamped image names. The dedicated backup directory and the existing staging directory are excluded from future live images. The final verified ZIP64 package belongs to the invoking user (0600), even when imaging uses sudo. Root-owned staging and incomplete checkpoints remain protected for safe retries; retained raw recovery images are handed over after successful packaging. Choose a destination that supports Linux ownership and permissions.
+New Btrfs live imaging runs default to `~/System-Backups`, with unique timestamped image names. Ext4 live imaging requires a separate physical destination drive and proposes a directory on the largest writable eligible drive. The dedicated backup directory and the existing staging directory are excluded from future live images. The final verified ZIP64 package belongs to the invoking user (0600), even when imaging uses sudo. Root-owned staging and incomplete checkpoints remain protected for safe retries; retained raw recovery images are handed over after successful packaging. Choose a destination that supports Linux ownership and permissions.
 
 The output remains a standard ZIP64 containing Zstandard data and checksum/recovery files. It is not encrypted. Keep a second copy on another physical disk and test an actual restore before relying on it.
 
-**Live imaging is still limited to the supported Arch-style GPT/EFI/systemd-boot/Btrfs profile.** Other layouts are rejected, not silently imaged incorrectly. Existing raw image packaging is not tied to this layout.
+## Live imaging profiles
+
+- Btrfs: existing Arch-style GPT/EFI/systemd-boot profile, with snapshot-based selective cloning.
+- Ext4: direct GPT disk with two partitions, Ext4 root and FAT EFI mounted at /efi, /boot/efi or /boot. Requires systemd-boot Type 1 entries, no active swap, no LVM/RAID/encryption, and a separate writable Linux filesystem on a different physical disk. The plan explicitly lists additional mounted drives that are excluded. It performs two live rsync passes, creates a new Ext4 filesystem inside a sparse image, updates the clone's root UUID references and verifies the cloned partition table and filesystems before packaging. The original source partitions are never formatted.
+- Ext4 live copying is **not atomic or application-consistent**. Close applications, databases, VMs and avoid system updates; use an offline imaging method if a quiescent copy is required. Only completed raw images can be resumed for compression. Interrupted live imaging starts over. Ext4 keeps OneDrive and games on the source system filesystem; caches and previous backups are excluded.
+- Other profiles are rejected, not silently imaged incorrectly. Existing raw image packaging is not tied to these layouts.
+
+Example for an Ext4 machine (choose an actual existing mount):
+```bash
+./system-backup --plan --details
+./system-backup --backup --destination /mnt/SSD/System-Backups
+```
+The estimate reserves working space for raw image, compressed stream and final ZIP. The final package is intended to be user-owned; root-owned staging is under .system-backup-ext4 in the chosen destination. Other drive fstab entries are preserved and may need editing if those drives are absent during recovery.
 
 ## Development status
 
-This branch is a development candidate, not a released or hardware-qualified backup tool. AMD/Intel OpenCL execution and real recovery boots must be tested before production use. Use v1.7.0 on main for the existing workflow while this branch is reviewed.
+This branch is a development candidate, not a released or hardware-qualified backup tool. AMD/Intel OpenCL execution, privileged Ext4 imaging and real recovery boots must be tested before production use. Use v1.7.0 on main for the existing workflow while this branch is reviewed.
 
 Run `bash tests/smoke.sh` as a normal user for non-destructive syntax and diagnostics checks.
