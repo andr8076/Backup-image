@@ -108,10 +108,53 @@ ext4_plan() {
   if (( details )); then heading 'Source disk layout'; lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS "$disk"; fi
   power_summary
 }
+# Accept only the known mounted-source dirty-bit report, not arbitrary FAT errors.
+# Production callers must first verify the target is the clone's unmounted loop.
+ext4_check_fat() {
+  local target=$1 log=$2 report rc=0
+  report=$(LC_ALL=C fsck.fat -n "$target" 2>&1) || rc=$?
+  printf '%s\n' "$report" >> "$log"
+  (( rc != 0 )) || return 0
+  if (( rc != 1 )) || ! python3 -I - "$target" "$report" <<'PYFATREPORT'
+import re,sys
+target,report=sys.argv[1:]
+lines=[x.strip() for x in report.splitlines() if x.strip()]
+expected_dirty=[
+    "Dirty bit is set. Fs was not properly unmounted and some data may be corrupt.",
+    "Automatically removing dirty bit.",
+    "Leaving filesystem unchanged.",
+]
+if len(lines)<5 or not re.fullmatch(r"fsck\.fat [0-9.]+(?: \([^)]+\))?",lines[0]):
+    raise SystemExit(1)
+if not re.fullmatch(re.escape(target)+r": \d+ files?, \d+/\d+ clusters",lines[-1]):
+    raise SystemExit(1)
+middle=lines[1:-1]
+# A mounted FAT32 volume can differ from its backup boot sector in byte 65;
+# FAT12/16 uses byte 37. Only the single dirty bit is eligible for repair.
+if middle[:2]==["There are differences between boot sector and its backup.",
+               "This is mostly harmless. Differences: (offset:original/backup)"]:
+    if len(middle)<4 or middle[2] not in ("65:01/00","37:01/00") or middle[3]!="Not automatically fixing this.":
+        raise SystemExit(1)
+    middle=middle[4:]
+raise SystemExit(0 if middle==expected_dirty else 1)
+PYFATREPORT
+  then
+    printf '%s\n' "$report" >&2
+    fail 'EFI filesystem has unexpected errors; refusing automatic repair.'
+  fi
+  note 'The cloned EFI volume inherited the mounted source dirty flag; clearing it on the clone only.'
+  rc=0
+  LC_ALL=C fsck.fat -a "$target" >> "$log" 2>&1 || rc=$?
+  (( rc == 0 || rc == 1 )) || fail 'Clone EFI dirty-flag repair failed.'
+  LC_ALL=C fsck.fat -n "$target" >> "$log" 2>&1 || {
+    cat "$log" >&2
+    fail 'EFI filesystem still fails verification after clone-only repair.'
+  }
+}
 ext4_build() (
   local omit=${1:?} saved_dest=${2:?} saved_keep=${3:?} saved_level=${4:?} saved_threads=${5:?} saved_reserve=${6:?}
   local resume_build=${9:-0} saved_gpu=${10:-auto}
-  local out tmp dst boot rl='' bl='' image='' final='' t rc host bytes rstart rbytes estart ebytes old_uuid new_uuid partuuid
+  local out tmp dst boot rl='' bl='' image='' final='' t rc host bytes rstart rbytes estart ebytes old_uuid new_uuid partuuid efi_sha current_efi_sha
   [[ $omit == no ]] || fail 'Ext4 currently includes OneDrive data.'
   [[ $resume_build == 0 ]] || fail 'Ext4 cannot resume unfinished imaging. Start a new backup.'
   gpu_valid_policy "$saved_gpu" || fail 'Invalid saved GPU policy.'
@@ -172,6 +215,16 @@ PYSETEXT
   sfdisk --no-reread --no-tell-kernel "$image" < "$out/partition-table.sfdisk"
   sfdisk --verify "$image"
   [[ -f $image && ! -L $image ]] || fail 'Image is not a regular file.'
+  # Verify the EFI clone before starting the expensive root copy. Record the
+  # original bytes so a boot update during copying cannot go unnoticed.
+  stage 'Copying and prechecking EFI system partition'
+  dd if="$esp" of="$image" bs=4M oflag=seek_bytes seek="$((estart*512))" conv=notrunc,fsync status=progress
+  bl=$(losetup --find --show --offset "$((estart*512))" --sizelimit "$ebytes" "$image")
+  [[ $bl == /dev/loop* && $(losetup -n -O BACK-FILE "$bl") == "$image" && $(blockdev --getsize64 "$bl") == "$ebytes" ]] || fail 'EFI loop mapping verification failed.'
+  cmp "$esp" "$bl" || fail 'EFI partition changed while copying.'
+  efi_sha=$(sha256sum -- "$bl"); efi_sha=${efi_sha%% *}
+  [[ $efi_sha =~ ^[0-9a-f]{64}$ ]] || fail 'Cannot hash the original EFI bytes.'
+  ext4_check_fat "$bl" "$out/filesystem-check.txt"
   rl=$(losetup --find --show --offset "$((rstart*512))" --sizelimit "$rbytes" "$image")
   [[ $rl == /dev/loop* && $(losetup -n -O BACK-FILE "$rl") == "$image" && $(blockdev --getsize64 "$rl") == "$rbytes" ]] || fail 'Loop mapping verification failed.'
   stage 'Preparing Ext4 filesystem inside the new image'
@@ -205,11 +258,10 @@ EXTFILTER
     chmod 755 -- "$dst$t"
   done
   chmod 1777 "$dst/tmp"
-  stage 'Copying EFI system partition'
-  dd if="$esp" of="$image" bs=4M oflag=seek_bytes seek="$((estart*512))" conv=notrunc,fsync status=progress
-  bl=$(losetup --find --show --offset "$((estart*512))" --sizelimit "$ebytes" "$image")
+  stage 'Checking source EFI has not changed during root copy'
+  current_efi_sha=$(sha256sum -- "$esp"); current_efi_sha=${current_efi_sha%% *}
+  [[ $current_efi_sha == "$efi_sha" ]] || fail 'Source EFI changed during root copy. Avoid kernel and bootloader updates during imaging.'
   [[ $bl == /dev/loop* && $(losetup -n -O BACK-FILE "$bl") == "$image" && $(blockdev --getsize64 "$bl") == "$ebytes" ]] || fail 'EFI loop mapping verification failed.'
-  cmp "$esp" "$bl" || fail 'EFI partition changed while copying.'
   mount -t vfat -o nodev,nosuid,noexec "$bl" "$boot"
   [[ $(findmnt -n -o SOURCE -M "$boot") == "$bl" && -f $boot/EFI/systemd/systemd-bootx64.efi && -d $boot/loader/entries ]] || fail 'Unsupported EFI bootloader.'
   python3 -I - "$dst" "$boot" "$old_uuid" "$new_uuid" "$partuuid" <<'PYBOOTEXT'
@@ -257,7 +309,9 @@ PYBOOTEXT
   test -s "$dst/etc/passwd"; test -s "$dst/usr/lib/systemd/systemd"
   stage 'Checking new filesystems and partition table'
   sync -f "$dst"; sync -f "$boot"; umount "$boot"; umount "$dst"
-  fsck.fat -n "$bl" > "$out/filesystem-check.txt" 2>&1 || { cat "$out/filesystem-check.txt"; fail 'EFI filesystem check failed.'; }
+  # Reconfirm that the repair/check target is our unmounted image partition.
+  [[ $bl == /dev/loop* && $(losetup -n -O BACK-FILE "$bl") == "$image" && $(blockdev --getsize64 "$bl") == "$ebytes" ]] || fail 'EFI loop mapping verification failed.'
+  ext4_check_fat "$bl" "$out/filesystem-check.txt"
   e2fsck -fn "$rl" >> "$out/filesystem-check.txt" 2>&1 || { cat "$out/filesystem-check.txt"; fail 'Ext4 filesystem check failed.'; }
   losetup -d "$bl"; bl=''; losetup -d "$rl"; rl=''
   sfdisk --verify "$image"

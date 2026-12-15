@@ -1,6 +1,6 @@
 # System Backup (Backup-image)
 
-Development version 1.8.2. Linux selective recovery imaging and verified packaging of existing raw disk images.
+Development version 1.8.3. Linux selective recovery imaging and verified packaging of existing raw disk images.
 
 ## Getting started
 
@@ -42,7 +42,7 @@ The output remains a standard ZIP64 containing Zstandard data and checksum/recov
 ## Live imaging profiles
 
 - Btrfs: existing Arch-style GPT/EFI/systemd-boot profile, with snapshot-based selective cloning.
-- Ext4: direct GPT disk with two partitions, Ext4 root and FAT EFI mounted at /efi, /boot/efi or /boot. Requires systemd-boot Type 1 entries, no active swap, no LVM/RAID/encryption, and a separate writable Linux filesystem on a different physical disk. The plan explicitly lists additional mounted drives that are excluded. It performs two live rsync passes, creates a new Ext4 filesystem inside a sparse image, updates the clone's root UUID references and verifies the cloned partition table and filesystems before packaging. The original source partitions are never formatted.
+- Ext4: direct GPT disk with two partitions, Ext4 root and FAT EFI mounted at /efi, /boot/efi or /boot. Requires systemd-boot Type 1 entries, no active swap, no LVM/RAID/encryption, and a separate writable Linux filesystem on a different physical disk. The plan explicitly lists additional mounted drives that are excluded. It performs two live rsync passes, creates a new Ext4 filesystem inside a sparse image, updates the clone's root UUID references and verifies the cloned partition table and filesystems before packaging. The original source partitions are never formatted. EFI is copied and checked before the expensive root copy; the known mounted-volume dirty flag may be cleared on the clone only, and the original EFI bytes must remain unchanged during copying.
 - Ext4 live copying is **not atomic or application-consistent**. Close applications, databases, VMs and avoid system updates; use an offline imaging method if a quiescent copy is required. Only completed raw images can be resumed for compression. Interrupted live imaging starts over. Ext4 keeps OneDrive and games on the source system filesystem; caches and previous backups are excluded.
 - Other profiles are rejected, not silently imaged incorrectly. Existing raw image packaging is not tied to these layouts.
 

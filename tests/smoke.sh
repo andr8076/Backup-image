@@ -41,3 +41,5 @@ python3 tests/test_ext4.py
   [[ $result == *'Invalid staging-space measurements'* ]]
   printf 'Internal initialization and Ext4 space checks: passed\n'
 )
+
+bash tests/test_efi.sh
