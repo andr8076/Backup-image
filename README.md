@@ -1,6 +1,6 @@
 # System Backup (Backup-image)
 
-Development version 1.8.1. Linux selective recovery imaging and verified packaging of existing raw disk images.
+Development version 1.8.2. Linux selective recovery imaging and verified packaging of existing raw disk images.
 
 ## Getting started
 

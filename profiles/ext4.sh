@@ -40,8 +40,24 @@ ext4_layout() {
   done <<< "$data"
   base=''
 }
-ext4_used() { df -B1 --output=used / | awk 'NR==2 {print $1}'; }
-ext4_minimum() { local u; u=$(ext4_used); printf '%s\n' "$((3*u+reserve+8*1024**3))"; }
+ext4_used() {
+  local bytes
+  bytes=$(df -B1 --output=used / | awk 'NR==2 {print $1}') || return 1
+  [[ $bytes =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$bytes"
+}
+ext4_minimum() {
+  local u
+  u=$(ext4_used) || return 1
+  printf '%s\n' "$((3*u+reserve+8*1024**3))"
+}
+ext4_check_staging_space() {
+  local free needed
+  free=$(avail "$1") || fail "Cannot determine available staging space at $1."
+  needed=$(ext4_minimum) || fail 'Cannot determine required staging space.'
+  [[ $free =~ ^[0-9]+$ && $needed =~ ^[0-9]+$ ]] || fail 'Invalid staging-space measurements.'
+  (( free > needed )) || fail "Insufficient staging space at $1: $(human "$free") available; $(human "$needed") required."
+}
 ext4_destination() {
   local d=$1 dev fs parent
   [[ $d == /* && -d $d && ! -L $d && $(realpath -e -- "$d") == "$d" ]] || fail 'Choose a real destination directory on a separate mounted drive.'
@@ -64,7 +80,7 @@ ext4_candidates() {
     [[ -b $dev && $(lsblk -dnro TYPE "$dev") == part ]] || continue
     parent=$(lsblk -dnro PKNAME "$dev")
     [[ -n $parent && /dev/$parent != "$disk" ]] || continue
-    free=$(avail "$t"); [[ $free =~ ^[0-9]+$ ]] || continue
+    free=$(avail "$t") || continue
     row "$t" "$(human "$free") free ($fs)"
     if (( free > best_free )); then ext4_default=$t/System-Backups; best_free=$free; fi
   done
@@ -103,7 +119,7 @@ ext4_build() (
   [[ -f $esp_mount/EFI/systemd/systemd-bootx64.efi && -d $esp_mount/loader/entries ]] || fail 'Ext4 profile requires systemd-boot Type 1 entries.'
   if compgen -G "$esp_mount/EFI/Linux/*.efi" >/dev/null; then fail 'UKI boot entries are not supported by this profile.'; fi
   reserve=$((10#$saved_reserve*1024*1024))
-  (( $(avail "$saved_dest") > $(ext4_minimum) )) || fail 'Insufficient conservative staging space.'
+  ext4_check_staging_space "$saved_dest"
   [[ ! -L $base ]] || fail 'Unsafe staging directory.'
   if [[ ! -e $base ]]; then mkdir -m750 -- "$base"; chgrp "$ownergroup" "$base"; fi
   [[ -d $base && ! -L $base && $(stat -c %u "$base") == 0 && $(stat -c %a "$base") == 750 ]] || fail 'Staging must be root-owned with mode 750.'

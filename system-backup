@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=1.8.1-dev
+VERSION=1.8.2-dev
 started=$SECONDS
 heading() {
   printf '\n'
@@ -1143,6 +1143,14 @@ tidy_completed() {
   exec {tidyfd}<"$d"; flock -n "$tidyfd" || fail 'Backup directory is busy.'
   bundle_metadata "$d" "$archive"
 }
+# Shared helpers must be initialized before privileged internal dispatch.
+human() { numfmt --to=iec-i --suffix=B "$1"; }
+avail() {
+  local bytes
+  bytes=$(df -B1 --output=avail -- "$1" | awk 'NR==2 {print $1}') || return 1
+  [[ $bytes =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$bytes"
+}
 # Load profile functions before the internal entry point.
 profile_module=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/profiles/ext4.sh
 [[ -r $profile_module ]] || fail 'Ext4 profile module missing; clone the complete repository.'
@@ -1268,8 +1276,6 @@ if (( ! plan && ! approved && ! pack_approved )) && [[ -t 0 ]] && ! command -v b
     fi
   fi
 fi
-human() { numfmt --to=iec-i --suffix=B "$1"; }
-avail() { df -B1 --output=avail -- "$1" | awk 'NR==2 {print $1}'; }
 # Expand only a leading ~/; never evaluate user input as shell code.
 expand_path() { case $1 in '~/'*) printf '%s/%s' "${HOME}" "${1:2}";; *) printf '%s' "$1";; esac; }
 choose_dest() {
@@ -1545,7 +1551,7 @@ if [[ $mode == build ]]; then
       [[ -n $dest || -n $ext4_default ]] || fail 'No suitable separate destination; specify --destination DIRECTORY.'
       choose_dest "$ext4_default"
       ext4_destination "$dest"
-      (( $(avail "$dest") > $(ext4_minimum) )) || fail 'Destination has insufficient conservative staging space. Choose a larger separate drive.'
+      ext4_check_staging_space "$dest"
     else
       if confirm 'Exclude OneDrive (only if fully synchronized, for all users)?'; then omit=yes; else omit=no; fi
       note "Press Enter to save in your private $ownerhome/System-Backups directory."
