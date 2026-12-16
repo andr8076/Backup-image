@@ -43,3 +43,5 @@ python3 tests/test_ext4.py
 )
 
 bash tests/test_efi.sh
+
+python3 tests/test_direct_zip.py

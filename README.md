@@ -1,6 +1,6 @@
 # System Backup (Backup-image)
 
-Development version 1.8.3. Linux selective recovery imaging and verified packaging of existing raw disk images.
+Development version 1.8.4. Linux selective recovery imaging and verified packaging of existing raw disk images.
 
 ## Getting started
 
@@ -37,7 +37,7 @@ On an interactive terminal the script opens a menu. Run it as your normal user; 
 
 New Btrfs live imaging runs default to `~/System-Backups`, with unique timestamped image names. Ext4 live imaging requires a separate physical destination drive and proposes a directory on the largest writable eligible drive. The dedicated backup directory and the existing staging directory are excluded from future live images. The final verified ZIP64 package belongs to the invoking user (0600), even when imaging uses sudo. Root-owned staging and incomplete checkpoints remain protected for safe retries; retained raw recovery images are handed over after successful packaging. Choose a destination that supports Linux ownership and permissions.
 
-The output remains a standard ZIP64 containing Zstandard data and checksum/recovery files. It is not encrypted. Keep a second copy on another physical disk and test an actual restore before relying on it.
+The output remains a standard ZIP64 containing Zstandard data and checksum/recovery files. New compression jobs write checkpointed Zstandard frames directly into the stored ZIP64 member, finalize its header and directory in place, append recovery metadata, and independently verify the final member's CRC, compressed SHA-256 and decompressed raw digest before publishing the same inode. No duplicate compressed-image copy is needed. Older schema-1 compression checkpoints continue to use the legacy packaging path. The current conservative live-imaging space estimate is unchanged. It is not encrypted. Keep a second copy on another physical disk and test an actual restore before relying on it.
 
 ## Live imaging profiles
 

@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=1.8.3-dev
+VERSION=1.8.4-dev
 started=$SECONDS
 heading() {
   printf '\n'
@@ -1693,8 +1693,10 @@ if [[ $gpu_policy != none ]]; then
   gpu_runner=$(gpu_runtime) || gpu_runner='[]'
   opencl_runner=$(gpu_runtime opencl) || opencl_runner='[]'
 fi
-python3 -I - "$source" "$work" "$level" "$threads" "$reserve" "$expected" "$raw_alg" "$gpu_policy" "$gpu_data" "$gpu_runner" "$opencl_runner" "$gpu_helper" <<'PYCHUNKS'
-import hashlib,json,os,stat,subprocess,sys,shutil,time,threading
+direct_zip_helper=$(dirname -- "$(realpath -e -- "$self")")/backends/direct_zip.py
+[[ -f $direct_zip_helper ]] || fail 'Direct ZIP module missing; clone the complete repository.'
+python3 -I - "$source" "$work" "$level" "$threads" "$reserve" "$expected" "$raw_alg" "$gpu_policy" "$gpu_data" "$gpu_runner" "$opencl_runner" "$gpu_helper" "$direct_zip_helper" <<'PYCHUNKS'
+import hashlib,json,os,stat,subprocess,sys,shutil,time,threading,zlib,importlib.util
 from pathlib import Path
 source,work=map(Path,sys.argv[1:3])
 level,threads,reserve=map(int,sys.argv[3:6])
@@ -1703,6 +1705,10 @@ raw_alg=sys.argv[7]
 gpu_policy,gpu_data=sys.argv[8:10]
 gpu_runner=json.loads(sys.argv[10])
 opencl_runner=json.loads(sys.argv[11]); opencl_helper=sys.argv[12]
+sys.dont_write_bytecode=True
+spec=importlib.util.spec_from_file_location("direct_zip",sys.argv[13])
+direct_zip=importlib.util.module_from_spec(spec);spec.loader.exec_module(direct_zip)
+image_member=source.name+".zst"
 CHUNK=1024**3
 BLOCK=4*1024**2
 statepath=work/"compression.json"
@@ -1725,13 +1731,15 @@ def trusted(path):
     st=path.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022:
         stop("Untrusted checkpoint: "+str(path))
-def digest_range(f,start,count):
+def digest_range(f,start,count,aggregate,crc):
     h=hashlib.sha256();f.seek(start)
     while count:
         b=f.read(min(BLOCK,count))
         if not b: stop("Checkpoint archive truncated")
         h.update(b);count-=len(b)
-    return h.hexdigest()
+        if aggregate is not None:
+            aggregate.update(b);crc=zlib.crc32(b,crc)
+    return h.hexdigest(),crc
 def capacity(f,needed):
     st=os.fstatvfs(f.fileno())
     if st.f_bavail*st.f_frsize < reserve+needed:
@@ -1739,7 +1747,7 @@ def capacity(f,needed):
 ident=identity()
 if statepath.exists() or statepath.is_symlink():
     trusted(statepath);state=json.loads(statepath.read_text())
-    if state.get("schema")!=1 or state.get("identity")!=ident or state.get("chunk")!=CHUNK or state.get("level")!=level:
+    if state.get("schema") not in (1,2) or state.get("identity")!=ident or state.get("chunk")!=CHUNK or state.get("level")!=level:
         stop("Source image or compression settings changed; checkpoint retained for review.")
     receipt_alg=raw_alg
     raw_alg=state.get("raw_algorithm","sha256")
@@ -1766,10 +1774,15 @@ else:
             with source.open("rb") as f: raw=hashlib.file_digest(f,"sha256").hexdigest()
     if identity()!=ident: stop("Source changed during hashing.")
     fd=os.open(outpath,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-    os.fsync(fd);os.close(fd);syncdir(work)
-    state=dict(schema=1,identity=ident,chunk=CHUNK,level=level,raw_algorithm=raw_alg,raw_digest=raw,frames=[])
+    with os.fdopen(fd,"wb") as initial:
+        initial.write(direct_zip.header(image_member))
+        initial.flush();os.fsync(initial.fileno())
+    syncdir(work)
+    state=dict(schema=2,identity=ident,chunk=CHUNK,level=level,raw_algorithm=raw_alg,raw_digest=raw,frames=[])
     save(state)
 trusted(outpath)
+direct=state["schema"]==2
+prefix=len(direct_zip.header(image_member)) if direct else 0
 size=ident[2]
 # Benchmarks use bounded samples from the actual image, not synthetic zero data.
 # GPU code runs in a separate process: no CUDA dependency in the recovery path.
@@ -1881,13 +1894,16 @@ if (size>=64*1024**2 or (gpu_candidates and gpu_policy!="auto" and size>0)) and 
             print("    Preferred GPU failed validation; CPU fallback.",flush=True)
     del sample,parts
 with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
-    offset=position=0
+    offset=0;position=prefix
+    archive_hash=hashlib.sha256() if direct else None
+    archive_crc=0
     frames=state["frames"]
     for frame in frames:
         n,c,h=frame
         if n!=min(CHUNK,size-offset) or n<=0 or type(c)!=int or c<=0:
             stop("Invalid checkpoint record")
-        if digest_range(out,position,c)!=h: stop("Saved compression frame failed verification.")
+        digest,archive_crc=digest_range(out,position,c,archive_hash,archive_crc)
+        if digest!=h: stop("Saved compression frame failed verification.")
         offset+=n;position+=c
     # Discard only bytes after the last durable, verified frame.
     if out.seek(0,2)<position: stop("Checkpoint archive truncated")
@@ -1911,6 +1927,8 @@ with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
                 "count="+str((n+BLOCK-1)//BLOCK),"status=none"],stdout=subprocess.PIPE)
             z=None
             h=hashlib.sha256();written=0;ok=False
+            candidate_hash=archive_hash.copy() if direct else None
+            candidate_crc=archive_crc
             try:
                 z=subprocess.Popen(cmd,stdin=dd.stdout,stdout=subprocess.PIPE)
                 dd.stdout.close()
@@ -1924,6 +1942,8 @@ with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
                         if not nwrite: stop("Short archive write")
                         view=view[nwrite:]
                     h.update(data);written+=len(data)
+                    if direct:
+                        candidate_hash.update(data);candidate_crc=zlib.crc32(data,candidate_crc)
                 zrc=z.wait();drc=dd.wait()
                 ok=(zrc==0 and drc==0 and written>0)
             except FileNotFoundError:
@@ -1967,6 +1987,8 @@ with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
                     if proc.wait()!=0 or errors: ok=False
             if ok:
                 selected=cmd
+                if direct:
+                    archive_hash=candidate_hash;archive_crc=candidate_crc
                 break
             print("    Compression backend failed; retrying this frame with a simpler backend.",flush=True)
         else: stop("Compression frame failed on all backends.")
@@ -1978,6 +2000,9 @@ with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
     if not size and not frames:
         # Empty standalone images still need a valid Zstandard frame.
         stop("Empty images are not supported.")
+    if direct:
+        direct_zip.seal_image(out,image_member,position-prefix,archive_crc)
+        (work/"direct.digest").write_text(archive_hash.hexdigest()+"\n")
 # Verify compressed output and compute its checksum in a single read pass.
 # Existing SHA-256 checkpoints remain readable; new receipts identify the algorithm.
 (work/"raw.digest").write_text(raw+"\n")
@@ -1985,15 +2010,19 @@ with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
 PYCHUNKS
 raw=$(cat "$work/raw.digest"); raw_alg=$(cat "$work/raw.algorithm")
 [[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
-archive_alg=$(preferred_hash)
+direct_mode=0
+if [[ -f $work/direct.digest ]]; then
+  direct_mode=1
+  archive_alg=sha256
+else archive_alg=$(preferred_hash); fi
 manifest=$archive.$archive_alg
-stage "Verifying decompressed contents ($raw_alg) and hashing archive ($archive_alg)"
+
 # Both hash processes and the CPU decoder run concurrently. Explicitly wait for
 # every process and propagate failures; no unchecked process substitutions.
 verify_archive() {
-python3 - "$work/archive" "$raw_alg" "$archive_alg" "$raw" "$logical" > "$work/verified.digest" <<'PYVERIFY'
-import hashlib,subprocess,sys,threading
-path,raw_alg,archive_alg,expected,size=sys.argv[1:]
+python3 -I - "$work/archive" "$raw_alg" "$archive_alg" "$raw" "$logical" "$direct_mode" "$name.zst" > "$work/verified.digest" <<'PYVERIFY'
+import hashlib,subprocess,sys,threading,zipfile,contextlib,time
+path,raw_alg,archive_alg,expected,size,direct,member=sys.argv[1:]
 def command(alg):
     return ["b3sum"] if alg=="blake3" else ["sha256sum"]
 def checked(p):
@@ -2007,10 +2036,15 @@ try:
     rawhash=subprocess.Popen(command(raw_alg),stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(rawhash)
     errors=[]; total=[0]
     def decode():
+        last=0
         try:
             while data:=decoder.stdout.read(4*1024**2):
                 total[0]+=len(data)
                 rawhash.stdin.write(data)
+                now=time.monotonic()
+                if now-last>=5:
+                    print(f"    Verified raw bytes: {total[0]/1024**3:.1f} / {int(size)/1024**3:.1f} GiB",file=sys.stderr,flush=True)
+                    last=now
         except Exception as e:
             errors.append(e)
             # Unblock the producer if the consumer has failed.
@@ -2018,7 +2052,12 @@ try:
         finally: rawhash.stdin.close()
     worker=threading.Thread(target=decode);worker.start()
     try:
-        with open(path,"rb") as f:
+        with contextlib.ExitStack() as stack:
+            if direct=="1":
+                z=stack.enter_context(zipfile.ZipFile(path))
+                f=stack.enter_context(z.open(member))
+            else:
+                f=stack.enter_context(open(path,"rb"))
             while data:=f.read(4*1024**2):
                 archive.stdin.write(data);decoder.stdin.write(data)
     finally:
@@ -2032,16 +2071,7 @@ finally:
         if p.poll() is None: p.kill();p.wait()
 PYVERIFY
 }
-if ! verify_archive; then
-  if [[ $archive_alg == blake3 && $raw_alg == sha256 ]]; then
-    note 'Verification with optional archive BLAKE3 failed; retrying with SHA-256.'
-    archive_alg=sha256; manifest=$archive.sha256
-    verify_archive || fail 'Archive verification failed; source retained.'
-  else fail 'Archive verification failed; source retained.'; fi
-fi
-compressed=$(cat "$work/verified.digest")
-[[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
-[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+write_receipts() {
 if [[ $archive_alg == blake3 ]]; then archive_tool=b3sum; else archive_tool=sha256sum; fi
 if [[ $raw_alg == blake3 ]]; then raw_tool=b3sum; else raw_tool=sha256sum; fi
 # Keep the checksum file strictly compatible with both checksum utilities.
@@ -2063,6 +2093,59 @@ Do not overwrite a disk containing your only backup. This package is not encrypt
 A passing checksum is not a successful recovery boot test.
 RESTORE
 if [[ -r $dir/RESTORE.txt ]]; then printf '\n--- Original builder recovery instructions ---\n' >> "$work/restore"; cat -- "$dir/RESTORE.txt" >> "$work/restore"; fi
+}
+if (( direct_mode )); then
+  compressed=$(cat "$work/direct.digest")
+  [[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
+  write_receipts
+  bundle_kind=image
+  if [[ -f $dir/COMPLETE && -f $dir/settings.json && $EUID == 0 ]]; then bundle_kind=system; fi
+  stage 'Finalizing ZIP64 directory and recovery metadata (no image copy)'
+  python3 -I "$direct_zip_helper" prepare "$work" "$dir" "$name" "$bundle_kind"
+  zip_identity=$(python3 -I "$direct_zip_helper" identity "$work/archive")
+  stage 'Verifying final ZIP64 image, CRC and decoded raw checksum'
+  verify_archive || fail 'Final ZIP verification failed; source and checkpoints retained.'
+  [[ $(cat "$work/verified.digest") == "$compressed" ]] || fail 'Final ZIP compressed checksum differs; source retained.'
+  [[ $(python3 -I "$direct_zip_helper" identity "$work/archive") == "$zip_identity" ]] || fail 'Final ZIP changed during verification.'
+  [[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+  python3 -I "$direct_zip_helper" publish "$work" "$package" "$dir" "$bundle_kind" "$zip_identity"
+  if (( ! keep )); then
+    [[ $(signature) == "$before" ]] || fail 'Source changed before cleanup; source retained.'
+    rm -- "$source"; sync -f "$dir"
+    printf 'Verified. Original raw image removed.\n'
+  elif (( EUID == 0 )) && [[ $bundle_kind == system ]]; then
+    python3 -I - "$source" <<'PYDIRECTOWNER'
+import os,pwd,stat,sys
+uid=int(os.environ["SUDO_UID"])
+user=pwd.getpwuid(uid)
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+try:
+    st=os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0: raise SystemExit("Unsafe raw image ownership transfer")
+    os.fchmod(fd,0o600);os.fchown(fd,user.pw_uid,user.pw_gid);os.fsync(fd)
+finally: os.close(fd)
+PYDIRECTOWNER
+  fi
+  pack_finished=1
+  stage 'Backup completed and verified'
+  printf 'Backup: %s (%s)\n' "$package" "$(human "$(stat -c %s -- "$package")")"
+  printf 'Work completed in %s.\n' "$(elapsed)"
+  note 'Extract the ZIP64 package and read READ-ME-FIRST.txt before restoration.'
+  note 'The archive is not encrypted. Integrity verification is not a recovery boot test.'
+  exit 0
+fi
+stage "Verifying decompressed contents ($raw_alg) and hashing archive ($archive_alg)"
+if ! verify_archive; then
+  if [[ $archive_alg == blake3 && $raw_alg == sha256 ]]; then
+    note 'Verification with optional archive BLAKE3 failed; retrying with SHA-256.'
+    archive_alg=sha256; manifest=$archive.sha256
+    verify_archive || fail 'Archive verification failed; source retained.'
+  else fail 'Archive verification failed; source retained.'; fi
+fi
+compressed=$(cat "$work/verified.digest")
+[[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
+[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+write_receipts
 # Apply the private ownership and permissions checked before compression.
 for f in archive checksum restore; do private_file "$work/$f"; done
 sync -f "$work/archive"; sync -f "$work/checksum"; sync -f "$work/restore"
