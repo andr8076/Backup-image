@@ -1,6 +1,6 @@
 # System Backup (Backup-image)
 
-Development version 1.8.4. Linux selective recovery imaging and verified packaging of existing raw disk images.
+Development version 1.8.5. Linux selective recovery imaging and verified packaging of existing raw disk images.
 
 ## Getting started
 
@@ -19,7 +19,7 @@ On an interactive terminal the script opens a menu. Run it as your normal user; 
 | `./system-backup --backup` | Start recovery imaging directly |
 | `./system-backup --keep -- /path/to/disk.img` | Package an existing image, keeping the source |
 | `./system-backup --retry` | Resume Btrfs recovery or compression |
-| `./system-backup --retry --destination DIRECTORY` | Resume compression of a verified Ext4 raw image |
+| `./system-backup --retry --destination DIRECTORY` | Resume Ext4 compression or final packaging from its original destination |
 | `./system-backup --gpu list` | Probe GPU availability and stable PCI IDs |
 | `./system-backup --gpu setup` | Install optional NVIDIA nvCOMP libraries |
 | `./system-backup --gpu setup-opencl` | Install optional OpenCL Python libraries |
@@ -58,3 +58,5 @@ The estimate reserves working space for raw image, compressed stream and final Z
 This branch is a development candidate, not a released or hardware-qualified backup tool. AMD/Intel OpenCL execution, privileged Ext4 imaging and real recovery boots must be tested before production use. Use v1.7.0 on main for the existing workflow while this branch is reviewed.
 
 Run `bash tests/smoke.sh` as a normal user for non-destructive syntax and diagnostics checks.
+
+Interrupted legacy ZIP consolidation can be retried from its saved attempt and original archive destination without imaging or recompression. A legacy PACKAGED marker alone is not proof of ZIP completion. The one-time legacy ZIP conversion still copies the stored compressed stream; new jobs use the direct ZIP writer.
