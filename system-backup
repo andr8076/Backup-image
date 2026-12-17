@@ -1521,20 +1521,1485 @@ if (( retry )); then
   if [[ -n $retry_archive ]]; then
     retry_destination=$(dirname -- "$retry_archive")
     exec {retrylock}<"$retry_destination"; flock -n "$retrylock" || fail 'Another packaging operation is active in the destination.'
-    exec {attemptlock}<"$previous"; flock -n "$attemptlock" || fail 'Recovery attempt is busy.'
+    if [[ ! $previous -ef $retry_destination ]]; then
+      exec {attemptlock}<"$previous"; flock -n "$attemptlock" || fail 'Recovery attempt is busy.'
+    fi
     check_space "$retry_destination"
     # Remember only a workspace that contains a hard link to the exact verified
     # input. Its redundant copy is removed only after final ZIP verification.
-    retry_workspace=$(python3 -I - "$self" "$previous" "$retry_archive" <<'PYRETRYWORK'
+    retry_workspace_info=$(python3 -I - "$self" "$previous" "$retry_archive" <<'PYRETRYWORK'
 import importlib.util,pathlib,sys
 script,attempt,archive=map(pathlib.Path,sys.argv[1:])
 sys.dont_write_bytecode=True
 spec=importlib.util.spec_from_file_location("retry_package",script.parent/"backends/retry_package.py")
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 p=m.workspace_for(attempt,archive)
-if p is not None: print(p)
+if p is not None:
+    st=p.lstat(); payload=(p/"archive").lstat()
+    print(p)
+    print(f"{st.st_dev}:{st.st_ino}:{payload.st_dev}:{payload.st_ino}")
 PYRETRYWORK
 )
+    retry_workspace=''; retry_workspace_id=''
+    if [[ -n $retry_workspace_info ]]; then
+      retry_workspace=${retry_workspace_info%
+    bundle_metadata "$previous" "$retry_archive" system || fail 'Final packaging incomplete; verified compressed data retained.'
+    if [[ -n $retry_workspace ]]; then
+      # Keep the small checkpoint receipts for audit. Release only the exact
+      # redundant payload inode identified before successful consolidation.
+      if ! python3 -I - "$self" "$retry_workspace" "$retry_workspace_id" <<'PYCLEANRETRY'
+import importlib.util,pathlib,sys
+script,p=map(pathlib.Path,sys.argv[1:3])
+sys.dont_write_bytecode=True
+spec=importlib.util.spec_from_file_location("retry_package",script.parent/"backends/retry_package.py")
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+m.release_workspace_payload(p,sys.argv[3])
+PYCLEANRETRY
+      then note 'Final ZIP is verified; old workspace was not cleaned. Inspect it manually.'; fi
+    fi
+    stage 'Backup completed and verified'
+    exit 0
+  fi
+  if [[ $profile == ext4 && -z $retry_raw ]]; then fail 'No verified Ext4 raw image to resume. Start a new backup.'; fi
+  approved=1
+  if [[ -n $retry_raw ]]; then
+    mode=pack; source=$retry_raw
+    valid_source
+    [[ $dest != @image ]] || dest=$dir
+  fi
+fi
+# Normalize numeric selections before escalation, never after driver numbering changes.
+if (( ! retry && ! plan )); then
+  if (( gpu_explicit )) && [[ $gpu_policy =~ ^[0-9]{1,6}$ ]]; then gpu_select
+  elif (( gpu_explicit )) && ! gpu_valid_policy "$gpu_policy"; then fail 'Invalid GPU policy.'; fi
+fi
+gpu_offer_setup() {
+  (( EUID != 0 && ! approved && ! pack_approved )) && [[ -t 0 && $gpu_policy != none ]] || return 0
+  local stable pci name status uuid available=0 missing=0 opencl_missing=0
+  while IFS=$'\t' read -r stable pci name status uuid; do
+    [[ $gpu_policy == auto || $gpu_policy == "$stable" || $gpu_policy == "$pci" ]] || continue
+    case $status in
+      'nvCOMP candidate'*) available=1;;
+      'nvCOMP not available') missing=1;;
+      'OpenCL backend unavailable'|'CUDA device unavailable') opencl_missing=1;;
+    esac
+  done < <(gpu_inventory)
+  if (( missing && ! available )); then
+    if confirm 'Install optional NVIDIA compression libraries (no system or driver changes)?'; then gpu_setup || :; fi
+  fi
+  if (( opencl_missing )); then
+    if [[ -f $gpu_helper && ! -x $HOME/.local/share/system-backup/opencl-venv/bin/python ]] && ! python3 -I -c 'import pyopencl' >/dev/null 2>&1; then
+      if confirm 'Install optional OpenCL libraries for AMD/Intel/NVIDIA GPUs?'; then opencl_setup || :; fi
+    else
+      note 'OpenCL runtime/device not available; CPU remains available. Run --gpu setup-opencl for guidance.'
+    fi
+  fi
+}
+# Confirm the integrated imaging profile before privileged execution.
+if [[ $mode == build ]]; then
+  if (( ! approved )); then
+    show_build_plan
+    if [[ $POWER_STATE != connected && $POWER_STATE != no-battery ]]; then
+      printf '\n'
+      require_power
+    fi
+    heading 'Backup options'
+    if [[ $profile == ext4 ]]; then
+      omit=no
+      confirm 'Proceed with a live, non-atomic copy of the system disk only (all other drives excluded)?' || fail 'Cancelled before imaging.'
+      [[ -n $dest || -n $ext4_default ]] || fail 'No suitable separate destination; specify --destination DIRECTORY.'
+      choose_dest "$ext4_default"
+      ext4_destination "$dest"
+      ext4_check_staging_space "$dest"
+    else
+      if confirm 'Exclude OneDrive (only if fully synchronized, for all users)?'; then omit=yes; else omit=no; fi
+      note "Press Enter to save in your private $ownerhome/System-Backups directory."
+      choose_dest "$ownerhome/System-Backups"
+    fi
+    if (( ! gpu_explicit )); then gpu_select; fi
+    gpu_offer_setup
+    heading 'Ready to create backup'
+    row 'OneDrive' "$([[ $omit == yes ]] && echo 'Excluded' || echo 'Included')"
+    if [[ $dest == @image ]]; then row 'Destination' "$base/<timestamp>/"; else row 'Destination' "$dest"; check_space "$dest"; fi
+    row 'Compression' "Zstandard, adaptive up to level $level"
+    row 'GPU preference' "$gpu_policy"
+    row 'Raw image' "$([[ $keep == 1 ]] && echo 'Retained' || echo 'Removed only after verification')"
+    row 'Sleep protection' 'Temporary inhibitor (if available)'
+    note 'Keep power connected; close apps and avoid system updates.'
+    confirm 'Create and package this backup?' || fail 'Cancelled. No image created.'
+    require_power
+  fi
+else
+  valid_source
+  if (( ! approved && ! pack_approved )); then
+    printf '\nExisting image: %s\n' "$source"
+    printf '%s\n' 'Includes: every byte in the existing image. Compression does not add or exclude files.'
+    if [[ -r $dir/home-exclusions.txt ]]; then printf '%s\n' 'Recorded home exclusions from its builder:'; cat -- "$dir/home-exclusions.txt"; fi
+    choose_dest "$dir"
+    [[ $dest != @image ]] || dest=$dir
+    if (( ! gpu_explicit )); then gpu_select; fi
+    gpu_offer_setup
+    printf 'Archive destination: %s\nGPU preference: %s\n' "$dest" "$gpu_policy"
+    printf 'Compression: Zstandard, adaptive up to level %s; %s\n' "$level" "$([[ $keep == 1 ]] && echo 'retain raw image' || echo 'remove raw image only after verification')"
+    check_space "$dest"
+    logical=$(stat -c %s -- "$source"); allocated=$(du -B1 -- "$source" | awk 'NR==1 {print $1}')
+    estimate=$((allocated + allocated/10 + 64*1024*1024))
+    printf 'Raw image apparent size: %s; allocated size: %s\n' "$(human "$logical")" "$(human "$allocated")"
+    printf 'Estimated archive working space: %s (approximate; the space guard remains active).\n' "$(human "$estimate")"
+    confirm 'Package this image?' || fail 'Cancelled. No image changed.'
+    require_power
+  fi
+fi
+# Escalate only if needed; the approved plan is carried forward, not repeated.
+if (( EUID != 0 && ! pack_approved )); then
+  need=0
+  if [[ $mode == build ]]; then need=1
+  elif [[ ! -r $source || ! -w $dest ]] || { (( ! keep )) && [[ ! -w $dir ]]; }; then need=1; fi
+  if (( need )); then
+    confirm 'Administrator access is needed for this operation. Continue?' || fail 'Administrator access declined.'
+    self=$(realpath -e -- "${BASH_SOURCE[0]}")
+    args=(--approved --destination "$dest" --gpu "$gpu_policy"); (( ! keep )) || args+=(--keep)
+    if [[ $mode == build ]]; then args+=(--onedrive-policy "$omit"); else args+=(-- "$source"); fi
+    command -v sudo >/dev/null || fail "sudo is not available."
+    protected_run sudo -- env IMAGE_PACK_LEVEL="$level" IMAGE_PACK_THREADS="$threads" IMAGE_PACK_RESERVE_MIB="$reserve_mib" bash "$self" "${args[@]}"
+    exit $?
+  fi
+fi
+# Non-privileged packaging also gets a temporary inhibitor.
+if [[ $mode == pack ]] && (( ! approved && ! pack_approved )); then
+  args=(--internal-pack-approved --destination "$dest" --gpu "$gpu_policy"); (( ! keep )) || args+=(--keep)
+  protected_run env IMAGE_PACK_LEVEL="$level" IMAGE_PACK_THREADS="$threads" IMAGE_PACK_RESERVE_MIB="$reserve_mib" bash "$self" "${args[@]}" -- "$source"
+  exit $?
+fi
+# Recheck power immediately before actual work, including after authentication.
+require_power
+work=''; buildwork=''; pack_finished=0
+cleanup() { local rc=$?; if (( pack_finished )) && [[ -n $work && -d $work ]]; then rm -rf -- "$work"; elif [[ -n $work && -d $work ]]; then note "Compression checkpoints retained: $work" >&2; fi; [[ -z $buildwork || ! -d $buildwork ]] || rm -rf -- "$buildwork"; if (( rc )); then printf '\nStopped (status %s). Any unremoved source image is retained.\n' "$rc" >&2; fi; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+if [[ $mode == build ]]; then
+  (( EUID == 0 )) || fail 'Recovery imaging requires administrator access.'
+  if (( ! retry )); then
+    exec {buildlock}>/run/system-backup-build.lock
+    flock -n "$buildlock" || fail 'Another system recovery backup is running.'
+  fi
+  if [[ $dest != @image ]]; then check_space "$dest"; fi
+  buildwork=$(mktemp -d)
+  builder=(bash "$self" --internal-build "$omit" "$dest" "$keep" "$level" "$threads" "$reserve_mib" "$previous" "$retry_delete" "$resume_build" "$gpu_policy")
+  if [[ $(findmnt -n -o FSTYPE -M /) == ext4 ]]; then
+    unshare --mount --propagation private -- "${builder[@]}" 2>&1 | tee "$buildwork/builder.log"
+  else
+    "${builder[@]}" 2>&1 | tee "$buildwork/builder.log"
+  fi
+  source=$(awk '/^COMPLETE: / {sub(/^COMPLETE: /, ""); p=$0} END {print p}' "$buildwork/builder.log")
+  [[ $source == /* && -f $(dirname -- "$source")/COMPLETE ]] || fail 'Integrated creator did not report a completed image. Nothing removed.'
+  valid_source
+  [[ $dest != @image ]] || dest=$dir
+  stage "Pre-compression power check"
+  require_power
+fi
+[[ -d $dest && -w $dest ]] || fail 'Destination is not writable. Source retained; retry with another directory.'
+archive=$dest/$name.zst; instructions=$archive.restore.txt
+package_name=${name%.img}.backup.zip
+package=$dest/$package_name
+# Lock both the source inode and destination directory for cooperating runs.
+exec {srcfd}<"$source"; flock -n "$srcfd" || fail 'Image is already being processed.'
+exec {lockfd}<"$dest"; flock -n "$lockfd" || fail 'Another image-pack operation is active in the destination.'
+for p in "$archive" "$archive.sha256" "$archive.blake3" "$instructions" "$package"; do [[ ! -e $p && ! -L $p ]] || fail "Output already exists: $p. Choose a different destination; nothing overwritten."; done
+check_space "$dest"
+logical=$(stat -c %s -- "$source"); allocated=$(du -B1 -- "$source" | awk 'NR==1 {print $1}')
+free=$(avail "$dest"); estimate=$((allocated + allocated/10 + 64*1024*1024))
+# Allocated size is a rough heuristic, particularly on compressed filesystems.
+printf 'Raw image apparent size: %s; allocated size: %s\n' "$(human "$logical")" "$(human "$allocated")"
+printf 'Planning estimate for archive working space: %s (not a guarantee).\n' "$(human "$estimate")"
+if (( free - reserve < estimate )); then
+  printf '%s\n' 'WARNING: free space is below the estimate. The original will be retained if the archive cannot fit.' >&2
+  confirm 'Try compression anyway with the free-space guard enabled?' || fail 'Choose another destination and retry.'
+fi
+# Stable private workspace tied to the canonical input path.
+work_id=$(printf '%s' "$source" | sha256sum); work_id=${work_id%% *}
+work=$dest/.system-backup-pack-${work_id:0:24}
+if [[ ! -e $work && ! -L $work ]]; then mkdir -m700 -- "$work"; fi
+[[ -d $work && ! -L $work && $(stat -c %u "$work") == "$EUID" && $(stat -c %a "$work") == 700 ]] ||
+  fail 'Untrusted compression workspace; nothing overwritten.'
+
+# Test private-file support before doing expensive work. Never broaden original access.
+# Privileged intermediates remain root-owned until final verification and cleanup.
+private_mode=600
+private_file() {
+  local f=$1 m
+  [[ $(stat -c %u -- "$f") == "$EUID" ]] || fail 'Destination cannot preserve safe working-file ownership.'
+  chmod "$private_mode" "$f" || fail 'Destination cannot preserve private file permissions.'
+  m=$(stat -c %a -- "$f"); [[ $m == "$private_mode" ]] || fail 'Destination cannot enforce private file permissions. Use a Linux filesystem or encrypted storage.'
+}
+: > "$work/permission-test"; private_file "$work/permission-test"; rm -- "$work/permission-test"
+signature() { stat -c '%d:%i:%s:%y:%z' -- "$source"; }
+before=$(signature)
+expected=''; raw_alg=$(preferred_hash)
+for receipt in BLAKE3SUMS SHA256SUMS; do
+  if [[ -f $dir/$receipt ]]; then
+    candidate=$(awk -v n="$name" 'substr($0,67)==n && substr($0,65,2) ~ /^ [ *]$/ {print substr($0,1,64)}' "$dir/$receipt")
+    if [[ -n $candidate ]]; then
+      expected=$candidate
+      if [[ $receipt == BLAKE3SUMS ]]; then raw_alg=blake3; else raw_alg=sha256; fi
+      break
+    fi
+  fi
+done
+stage "Checkpointed adaptive compression (zstd maximum level $level, threads $threads)"
+gpu_data=''; gpu_runner='[]'; opencl_runner='[]'
+if [[ $gpu_policy != none ]]; then
+  gpu_data=$(gpu_inventory) || note 'GPU discovery failed; using CPU.'
+  gpu_runner=$(gpu_runtime) || gpu_runner='[]'
+  opencl_runner=$(gpu_runtime opencl) || opencl_runner='[]'
+fi
+direct_zip_helper=$(dirname -- "$(realpath -e -- "$self")")/backends/direct_zip.py
+[[ -f $direct_zip_helper ]] || fail 'Direct ZIP module missing; clone the complete repository.'
+python3 -I - "$source" "$work" "$level" "$threads" "$reserve" "$expected" "$raw_alg" "$gpu_policy" "$gpu_data" "$gpu_runner" "$opencl_runner" "$gpu_helper" "$direct_zip_helper" <<'PYCHUNKS'
+import hashlib,json,os,stat,subprocess,sys,shutil,time,threading,zlib,importlib.util
+from pathlib import Path
+source,work=map(Path,sys.argv[1:3])
+level,threads,reserve=map(int,sys.argv[3:6])
+expected=sys.argv[6]
+raw_alg=sys.argv[7]
+gpu_policy,gpu_data=sys.argv[8:10]
+gpu_runner=json.loads(sys.argv[10])
+opencl_runner=json.loads(sys.argv[11]); opencl_helper=sys.argv[12]
+sys.dont_write_bytecode=True
+spec=importlib.util.spec_from_file_location("direct_zip",sys.argv[13])
+direct_zip=importlib.util.module_from_spec(spec);spec.loader.exec_module(direct_zip)
+image_member=source.name+".zst"
+CHUNK=1024**3
+BLOCK=4*1024**2
+statepath=work/"compression.json"
+outpath=work/"archive"
+def stop(message): raise SystemExit(message)
+def identity():
+    st=source.stat()
+    return [subprocess.check_output(["findmnt","-rn","-T",str(source),"-o","FSTYPE,UUID,FSROOT"],text=True).strip(),st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+def syncdir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+def save(state):
+    temp=statepath.with_suffix(".new")
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w") as f:
+        json.dump(state,f);f.flush();os.fsync(f.fileno())
+    os.replace(temp,statepath);syncdir(work)
+def trusted(path):
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022:
+        stop("Untrusted checkpoint: "+str(path))
+def digest_range(f,start,count,aggregate,crc):
+    h=hashlib.sha256();f.seek(start)
+    while count:
+        b=f.read(min(BLOCK,count))
+        if not b: stop("Checkpoint archive truncated")
+        h.update(b);count-=len(b)
+        if aggregate is not None:
+            aggregate.update(b);crc=zlib.crc32(b,crc)
+    return h.hexdigest(),crc
+def capacity(f,needed):
+    st=os.fstatvfs(f.fileno())
+    if st.f_bavail*st.f_frsize < reserve+needed:
+        stop("Insufficient space; completed compression frames retained.")
+ident=identity()
+if statepath.exists() or statepath.is_symlink():
+    trusted(statepath);state=json.loads(statepath.read_text())
+    if state.get("schema") not in (1,2) or state.get("identity")!=ident or state.get("chunk")!=CHUNK or state.get("level")!=level:
+        stop("Source image or compression settings changed; checkpoint retained for review.")
+    receipt_alg=raw_alg
+    raw_alg=state.get("raw_algorithm","sha256")
+    raw=state.get("raw_digest",state.get("raw_sha256"))
+    if expected and (expected!=raw or receipt_alg!=raw_alg): stop("Original checksum changed.")
+    if raw_alg not in ("sha256","blake3"): stop("Unknown checkpoint hash algorithm.")
+    if raw_alg=="blake3" and not shutil.which("b3sum"): stop("Install b3sum to verify this existing BLAKE3 checkpoint.")
+else:
+    if outpath.exists() or outpath.is_symlink(): stop("Archive exists without a checkpoint; inspect it manually.")
+    if expected:
+        if len(expected)!=64 or any(c not in "0123456789abcdef" for c in expected): stop("Invalid original checksum")
+        raw=expected
+        if raw_alg=="blake3" and not shutil.which("b3sum"): stop("Install b3sum to verify the original BLAKE3 receipt.")
+    else:
+        print(f"    Calculating original {raw_alg} (once)",flush=True)
+        if raw_alg=="blake3":
+            try:
+                raw=subprocess.check_output(["b3sum","--",str(source)],text=True).split()[0]
+                if len(raw)!=64 or any(c not in "0123456789abcdef" for c in raw): raise ValueError("Invalid BLAKE3 digest")
+            except (OSError,subprocess.SubprocessError,IndexError,ValueError):
+                print("    BLAKE3 unavailable; using SHA-256.",flush=True)
+                raw_alg="sha256"
+        if raw_alg=="sha256":
+            with source.open("rb") as f: raw=hashlib.file_digest(f,"sha256").hexdigest()
+    if identity()!=ident: stop("Source changed during hashing.")
+    fd=os.open(outpath,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"wb") as initial:
+        initial.write(direct_zip.header(image_member))
+        initial.flush();os.fsync(initial.fileno())
+    syncdir(work)
+    state=dict(schema=2,identity=ident,chunk=CHUNK,level=level,raw_algorithm=raw_alg,raw_digest=raw,frames=[])
+    save(state)
+trusted(outpath)
+direct=state["schema"]==2
+prefix=len(direct_zip.header(image_member)) if direct else 0
+size=ident[2]
+# Benchmarks use bounded samples from the actual image, not synthetic zero data.
+# GPU code runs in a separate process: no CUDA dependency in the recovery path.
+gpu_code=r"""
+import sys,subprocess
+from nvidia import nvcomp
+codec=nvcomp.Codec(algorithm="Zstd",bitstream_kind=nvcomp.BitstreamKind.RAW)
+while True:
+    data=sys.stdin.buffer.read(8*1024**2)
+    if not data: break
+    result=codec.encode(nvcomp.as_array(data).cuda())
+    packed=bytes(result.cpu())
+    # Validate each GPU-produced standard frame with the independent CPU decoder.
+    if subprocess.run(["zstd","-dc"],input=packed,capture_output=True,check=True,timeout=30).stdout!=data:
+        raise RuntimeError("GPU frame failed independent CPU round-trip")
+    sys.stdout.buffer.write(packed)
+"""
+cpu_count=len(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else (os.cpu_count() or 1)
+mem=512*1024**2
+try:
+    with open("/proc/meminfo") as f:
+        mem=int(next(line.split()[1] for line in f if line.startswith("MemAvailable:")))*1024
+except (OSError,StopIteration,ValueError): pass
+# Limit automatic worker counts by available RAM; explicitly requested counts are respected.
+max_workers=max(1,min(cpu_count,32,mem//(256*1024**2)))
+base_workers=threads or max(1,min(max_workers,(cpu_count+1)//2))
+fixed=["zstd","-T"+str(base_workers),"-"+str(level),"--check","-c"]
+single=["zstd","-T1","-"+str(level),"--check","-c"]
+basic=["zstd","-1","--check","-c"]
+selected=fixed
+best_cpu=fixed
+gpu_candidates=[]
+for line in gpu_data.splitlines():
+    fields=line.split("\t")
+    if len(fields)!=5: continue
+    stable,pci,name,status,uid=fields
+    if gpu_policy not in ("auto",stable,pci) and gpu_policy.lower() not in (stable.lower(),pci.lower()): continue
+    if status.startswith("OpenCL candidate") and uid.startswith("ocl:") and opencl_runner and shutil.which("timeout"):
+        try:
+            d=json.loads(uid[4:])
+            cmd=["timeout","--kill-after=5s","180s"]+opencl_runner+[opencl_helper,"--encode",d["selector"],d["vendor"],d["name"],d["pci"]]
+            gpu_candidates.append((name+" (OpenCL)",cmd))
+        except (ValueError,KeyError,TypeError): pass
+        continue
+    if uid=="-" or not status.startswith("nvCOMP candidate"): continue
+    # Mask all other NVIDIA GPUs. UUID remains stable across CUDA numbering changes.
+    # Insert CUDA visibility after setpriv's environment reset.
+    if not gpu_runner: continue
+    cmd=["timeout","--kill-after=5s","180s"]+gpu_runner[:-2]+["env","CUDA_VISIBLE_DEVICES="+uid]+gpu_runner[-2:]+["-c",gpu_code]
+    if shutil.which("timeout") and shutil.which("env"):
+        gpu_candidates.append((name,cmd))
+gpu_commands=[cmd for _,cmd in gpu_candidates]
+if gpu_policy=="none": print("    GPU disabled; CPU only.",flush=True)
+elif not gpu_candidates: print(f"    GPU preference {gpu_policy}: no usable GPU compression backend; CPU fallback.",flush=True)
+
+try:
+    helptext=subprocess.check_output(["zstd","--help"],stderr=subprocess.STDOUT,text=True)
+except (OSError,subprocess.SubprocessError): helptext=""
+if (size>=64*1024**2 or (gpu_candidates and gpu_policy!="auto" and size>0)) and sum(f[0] for f in state["frames"])<size:
+    sample_size=max(1,min(8*1024**2,size//3))
+    with source.open("rb") as f:
+        parts=[]
+        for start in (0,(size-sample_size)//2,size-sample_size):
+            f.seek(start);parts.append(f.read(sample_size))
+        sample=b"".join(parts)
+    # Model output cost using a conservative storage estimate, adjusted by a small
+    # actual write+fsync probe on the destination when there is spare space.
+    rate=200*1024**2
+    try:
+        if shutil.disk_usage(work).free>reserve+64*1024**2:
+            import tempfile
+            t=time.monotonic()
+            with tempfile.TemporaryFile(dir=work) as f:
+                # Random data avoids transparent filesystem compression.
+                probe=os.urandom(8*1024**2)
+                t=time.monotonic()
+                f.write(probe);f.flush();os.fsync(f.fileno())
+                rate=max(10*1024**2,len(probe)/max(.001,time.monotonic()-t))
+    except OSError: pass
+    candidates=[]
+    for workers in sorted({base_workers,threads or max_workers}):
+        for lev in sorted({1,min(3,level),level}):
+            candidates.append((f"CPU {workers} workers, level {lev}",["zstd","-T"+str(workers),"-"+str(lev),"--check","-c"]))
+    if "--adapt" in helptext and level>1:
+        candidates.append((f"CPU adaptive 1-{level}",["zstd","-T"+str(base_workers),f"--adapt=min=1,max={level}","--check","-c"]))
+    for name,cmd in gpu_candidates:
+        candidates.append((f"GPU {name} (standard Zstd)",cmd))
+    best=float("inf"); best_cpu_score=float("inf")
+    print("    Benchmarking compression on sampled image data...",flush=True)
+    for label,cmd in candidates:
+        try:
+            t=time.monotonic()
+            packed=subprocess.run(cmd,input=sample,capture_output=True,check=True,timeout=30).stdout
+            duration=time.monotonic()-t
+            decoded=subprocess.run(["zstd","-dc"],input=packed,capture_output=True,check=True,timeout=30).stdout
+            if decoded!=sample: continue
+            score=max(duration,len(packed)/rate)
+            # Explicit preference is honored whenever that GPU passes validation.
+            if gpu_policy not in ("auto","none") and cmd in gpu_commands: score=-1
+            print(f"      {label}: {len(sample)/max(duration,.001)/1024**2:.0f} MiB/s, {100*len(packed)/len(sample):.1f}% size",flush=True)
+            if cmd not in gpu_commands and score<best_cpu_score:
+                best_cpu_score=score;best_cpu=cmd
+            if score<best:
+                best=score;selected=cmd;selected_label=label
+        except (OSError,subprocess.SubprocessError): continue
+    if best<float("inf"):
+        print("    Selected: "+selected_label+"; "+("GPU" if selected in gpu_commands else "CPU"),flush=True)
+        if gpu_candidates and gpu_policy not in ("auto","none") and selected not in gpu_commands:
+            print("    Preferred GPU failed validation; CPU fallback.",flush=True)
+    del sample,parts
+with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
+    offset=0;position=prefix
+    archive_hash=hashlib.sha256() if direct else None
+    archive_crc=0
+    frames=state["frames"]
+    for frame in frames:
+        n,c,h=frame
+        if n!=min(CHUNK,size-offset) or n<=0 or type(c)!=int or c<=0:
+            stop("Invalid checkpoint record")
+        digest,archive_crc=digest_range(out,position,c,archive_hash,archive_crc)
+        if digest!=h: stop("Saved compression frame failed verification.")
+        offset+=n;position+=c
+    # Discard only bytes after the last durable, verified frame.
+    if out.seek(0,2)<position: stop("Checkpoint archive truncated")
+    out.truncate(position);out.seek(position)
+    if offset: print(f"    Resuming at {offset/1024**3:.1f} GiB / {size/1024**3:.1f} GiB",flush=True)
+    src.seek(offset)
+    while offset<size:
+        if identity()!=ident: stop("Source image changed.")
+        n=min(CHUNK,size-offset)
+        # A temporary raw chunk is avoided: dd streams the exact range to zstd.
+        # 1 GiB and 4 MiB blocks align; the final frame may be shorter.
+        start=offset
+        # Retry an unsuccessful acceleration backend from the last durable
+        # checkpoint. Space errors and filesystem write failures are not hidden.
+        choices=[]
+        for cmd in (selected,best_cpu,fixed,single,basic):
+            if cmd not in choices: choices.append(cmd)
+        for cmd in choices:
+            out.truncate(position);out.seek(position)
+            dd=subprocess.Popen(["dd","if="+str(source),"bs="+str(BLOCK),"skip="+str(start//BLOCK),
+                "count="+str((n+BLOCK-1)//BLOCK),"status=none"],stdout=subprocess.PIPE)
+            z=None
+            h=hashlib.sha256();written=0;ok=False
+            candidate_hash=archive_hash.copy() if direct else None
+            candidate_crc=archive_crc
+            try:
+                z=subprocess.Popen(cmd,stdin=dd.stdout,stdout=subprocess.PIPE)
+                dd.stdout.close()
+                while True:
+                    data=z.stdout.read(BLOCK)
+                    if not data: break
+                    capacity(out,len(data))
+                    view=memoryview(data)
+                    while view:
+                        nwrite=out.write(view)
+                        if not nwrite: stop("Short archive write")
+                        view=view[nwrite:]
+                    h.update(data);written+=len(data)
+                    if direct:
+                        candidate_hash.update(data);candidate_crc=zlib.crc32(data,candidate_crc)
+                zrc=z.wait();drc=dd.wait()
+                ok=(zrc==0 and drc==0 and written>0)
+            except FileNotFoundError:
+                ok=False
+            finally:
+                for proc in (z,dd):
+                    if proc is not None and proc.poll() is None: proc.kill();proc.wait()
+                if dd.stdout: dd.stdout.close()
+                if z is not None and z.stdout: z.stdout.close()
+            if ok and cmd in gpu_commands:
+                # Independently validate the unprivileged worker's exact frame.
+                out.flush()
+                proc=subprocess.Popen(["zstd","-dc"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+                errors=[]
+                def feed_frame():
+                    try:
+                        with outpath.open("rb") as f:
+                            f.seek(position)
+                            left=written
+                            while left:
+                                data=f.read(min(BLOCK,left))
+                                if not data: raise OSError("Truncated GPU frame")
+                                proc.stdin.write(data);left-=len(data)
+                    except (OSError,ValueError) as e: errors.append(e)
+                    finally:
+                        try: proc.stdin.close()
+                        except OSError as e: errors.append(e)
+                feeder=threading.Thread(target=feed_frame);feeder.start()
+                try:
+                    with source.open("rb") as original:
+                        original.seek(start); left=n
+                        while left:
+                            data=proc.stdout.read(min(BLOCK,left))
+                            if not data or data!=original.read(len(data)):
+                                ok=False;break
+                            left-=len(data)
+                        if left or proc.stdout.read(1): ok=False
+                finally:
+                    if not ok and proc.poll() is None: proc.kill()
+                    proc.stdout.close();feeder.join()
+                    if proc.wait()!=0 or errors: ok=False
+            if ok:
+                selected=cmd
+                if direct:
+                    archive_hash=candidate_hash;archive_crc=candidate_crc
+                break
+            print("    Compression backend failed; retrying this frame with a simpler backend.",flush=True)
+        else: stop("Compression frame failed on all backends.")
+        if identity()!=ident: stop("Source changed during compression.")
+        out.flush();os.fsync(out.fileno())
+        frames.append([n,written,h.hexdigest()]);save(state)
+        offset+=n;position+=written
+        print(f"    {offset/1024**3:6.1f} / {size/1024**3:.1f} GiB  ({100*offset/max(size,1):5.1f}%)",flush=True)
+    if not size and not frames:
+        # Empty standalone images still need a valid Zstandard frame.
+        stop("Empty images are not supported.")
+    if direct:
+        direct_zip.seal_image(out,image_member,position-prefix,archive_crc)
+        (work/"direct.digest").write_text(archive_hash.hexdigest()+"\n")
+# Verify compressed output and compute its checksum in a single read pass.
+# Existing SHA-256 checkpoints remain readable; new receipts identify the algorithm.
+(work/"raw.digest").write_text(raw+"\n")
+(work/"raw.algorithm").write_text(raw_alg+"\n")
+PYCHUNKS
+raw=$(cat "$work/raw.digest"); raw_alg=$(cat "$work/raw.algorithm")
+[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+direct_mode=0
+if [[ -f $work/direct.digest ]]; then
+  direct_mode=1
+  archive_alg=sha256
+else archive_alg=$(preferred_hash); fi
+manifest=$archive.$archive_alg
+
+# Both hash processes and the CPU decoder run concurrently. Explicitly wait for
+# every process and propagate failures; no unchecked process substitutions.
+verify_archive() {
+python3 -I - "$work/archive" "$raw_alg" "$archive_alg" "$raw" "$logical" "$direct_mode" "$name.zst" > "$work/verified.digest" <<'PYVERIFY'
+import hashlib,subprocess,sys,threading,zipfile,contextlib,time
+path,raw_alg,archive_alg,expected,size,direct,member=sys.argv[1:]
+def command(alg):
+    return ["b3sum"] if alg=="blake3" else ["sha256sum"]
+def checked(p):
+    data=p.stdout.read()
+    if p.wait()!=0: raise RuntimeError("Hash or decoder failed")
+    return data.decode().split()[0]
+procs=[]
+try:
+    archive=subprocess.Popen(command(archive_alg),stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(archive)
+    decoder=subprocess.Popen(["zstd","-dc"],stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(decoder)
+    rawhash=subprocess.Popen(command(raw_alg),stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(rawhash)
+    errors=[]; total=[0]
+    def decode():
+        last=0
+        try:
+            while data:=decoder.stdout.read(4*1024**2):
+                total[0]+=len(data)
+                rawhash.stdin.write(data)
+                now=time.monotonic()
+                if now-last>=5:
+                    print(f"    Verified raw bytes: {total[0]/1024**3:.1f} / {int(size)/1024**3:.1f} GiB",file=sys.stderr,flush=True)
+                    last=now
+        except Exception as e:
+            errors.append(e)
+            # Unblock the producer if the consumer has failed.
+            if decoder.poll() is None: decoder.kill()
+        finally: rawhash.stdin.close()
+    worker=threading.Thread(target=decode);worker.start()
+    try:
+        with contextlib.ExitStack() as stack:
+            if direct=="1":
+                z=stack.enter_context(zipfile.ZipFile(path))
+                f=stack.enter_context(z.open(member))
+            else:
+                f=stack.enter_context(open(path,"rb"))
+            while data:=f.read(4*1024**2):
+                archive.stdin.write(data);decoder.stdin.write(data)
+    finally:
+        archive.stdin.close();decoder.stdin.close();worker.join()
+    if errors: raise errors[0]
+    if decoder.wait()!=0 or total[0]!=int(size): raise RuntimeError("Decoded size or stream invalid")
+    if checked(rawhash)!=expected: raise RuntimeError("Decompressed checksum does not match original")
+    print(checked(archive))
+finally:
+    for p in procs:
+        if p.poll() is None: p.kill();p.wait()
+PYVERIFY
+}
+write_receipts() {
+if [[ $archive_alg == blake3 ]]; then archive_tool=b3sum; else archive_tool=sha256sum; fi
+if [[ $raw_alg == blake3 ]]; then raw_tool=b3sum; else raw_tool=sha256sum; fi
+# Keep the checksum file strictly compatible with both checksum utilities.
+printf '%s  %s\n' "$compressed" "$name.zst" > "$work/checksum"
+cat > "$work/restore" <<RESTORE
+Verified Zstandard disk image package, created $(date -Is).
+Archive: $name.zst
+Raw image: $name
+Raw $raw_alg: $raw
+Raw byte length: $logical
+
+Verify the archive in its directory: $archive_tool -c '$name.zst.$archive_alg'
+If BLAKE3 is used, install b3sum on the recovery system; GPU tools are never required.
+Decompress to a NEW output file on a filesystem that supports large sparse files:
+  zstd -d --sparse '$name.zst' -o '$name'
+Verify the resulting raw image against the raw $raw_alg above before restoration:
+  $raw_tool -- '$name'
+Do not overwrite a disk containing your only backup. This package is not encrypted.
+A passing checksum is not a successful recovery boot test.
+RESTORE
+if [[ -r $dir/RESTORE.txt ]]; then printf '\n--- Original builder recovery instructions ---\n' >> "$work/restore"; cat -- "$dir/RESTORE.txt" >> "$work/restore"; fi
+}
+if (( direct_mode )); then
+  compressed=$(cat "$work/direct.digest")
+  [[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
+  write_receipts
+  bundle_kind=image
+  if [[ -f $dir/COMPLETE && -f $dir/settings.json && $EUID == 0 ]]; then bundle_kind=system; fi
+  stage 'Finalizing ZIP64 directory and recovery metadata (no image copy)'
+  python3 -I "$direct_zip_helper" prepare "$work" "$dir" "$name" "$bundle_kind"
+  zip_identity=$(python3 -I "$direct_zip_helper" identity "$work/archive")
+  stage 'Verifying final ZIP64 image, CRC and decoded raw checksum'
+  verify_archive || fail 'Final ZIP verification failed; source and checkpoints retained.'
+  [[ $(cat "$work/verified.digest") == "$compressed" ]] || fail 'Final ZIP compressed checksum differs; source retained.'
+  [[ $(python3 -I "$direct_zip_helper" identity "$work/archive") == "$zip_identity" ]] || fail 'Final ZIP changed during verification.'
+  [[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+  python3 -I "$direct_zip_helper" publish "$work" "$package" "$dir" "$bundle_kind" "$zip_identity"
+  if (( ! keep )); then
+    [[ $(signature) == "$before" ]] || fail 'Source changed before cleanup; source retained.'
+    rm -- "$source"; sync -f "$dir"
+    printf 'Verified. Original raw image removed.\n'
+  elif (( EUID == 0 )) && [[ $bundle_kind == system ]]; then
+    python3 -I - "$source" <<'PYDIRECTOWNER'
+import os,pwd,stat,sys
+uid=int(os.environ["SUDO_UID"])
+user=pwd.getpwuid(uid)
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+try:
+    st=os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0: raise SystemExit("Unsafe raw image ownership transfer")
+    os.fchmod(fd,0o600);os.fchown(fd,user.pw_uid,user.pw_gid);os.fsync(fd)
+finally: os.close(fd)
+PYDIRECTOWNER
+  fi
+  pack_finished=1
+  stage 'Backup completed and verified'
+  printf 'Backup: %s (%s)\n' "$package" "$(human "$(stat -c %s -- "$package")")"
+  printf 'Work completed in %s.\n' "$(elapsed)"
+  note 'Extract the ZIP64 package and read READ-ME-FIRST.txt before restoration.'
+  note 'The archive is not encrypted. Integrity verification is not a recovery boot test.'
+  exit 0
+fi
+stage "Verifying decompressed contents ($raw_alg) and hashing archive ($archive_alg)"
+if ! verify_archive; then
+  if [[ $archive_alg == blake3 && $raw_alg == sha256 ]]; then
+    note 'Verification with optional archive BLAKE3 failed; retrying with SHA-256.'
+    archive_alg=sha256; manifest=$archive.sha256
+    verify_archive || fail 'Archive verification failed; source retained.'
+  else fail 'Archive verification failed; source retained.'; fi
+fi
+compressed=$(cat "$work/verified.digest")
+[[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
+[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+write_receipts
+# Apply the private ownership and permissions checked before compression.
+for f in archive checksum restore; do private_file "$work/$f"; done
+sync -f "$work/archive"; sync -f "$work/checksum"; sync -f "$work/restore"
+# Publish without overwriting. Hard links preferred; GNU mv -n handles filesystems without them.
+publish() {
+  local from=$1 to=$2
+  [[ ! -e $to && ! -L $to ]] || return 1
+  if ln -T -- "$from" "$to" 2>/dev/null; then return 0; fi
+  mv -n -T -- "$from" "$to" || return 1
+  [[ ! -e $from && -f $to && ! -L $to ]]
+}
+publish "$work/archive" "$archive" || fail 'Cannot publish archive; source retained.'
+publish "$work/checksum" "$manifest" || fail 'Cannot publish checksum; source and verified archive retained.'
+publish "$work/restore" "$instructions" || fail 'Cannot publish recovery instructions; source and verified archive retained.'
+sync -f "$dest"
+# Check the final path again before deleting the original.
+final_hash=$(hash_file "$archive_alg" "$archive"); final_hash=${final_hash%% *}
+[[ $final_hash == "$compressed" ]] || fail 'Published archive checksum differs; source retained.'
+if (( ! keep )); then
+  [[ $(signature) == "$before" ]] || fail 'Source changed before cleanup; source retained.'
+  rm -- "$source"; sync -f "$dir"
+  printf 'Verified. Original raw image removed.\n'
+else printf 'Verified. Original raw image retained.\n'; fi
+if [[ -f $dir/COMPLETE && -f $dir/settings.json && $EUID == 0 ]]; then
+  date -Is > "$dir/PACKAGED"
+  chgrp --reference="$dir/settings.json" "$dir/PACKAGED"
+  chmod 640 "$dir/PACKAGED"
+  sync -f "$dir"
+  bundle_kind=system
+else bundle_kind=image
+fi
+stage 'Creating self-contained backup package'
+if bundle_metadata "$dir" "$archive" "$bundle_kind"; then
+  pack_finished=1
+  if (( keep && EUID == 0 )) && [[ $bundle_kind == system ]]; then
+    python3 -I - "$source" <<'PYOWNER'
+import os,pwd,stat,sys
+uid=int(os.environ["SUDO_UID"])
+user=pwd.getpwuid(uid)
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+try:
+    st=os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0: raise SystemExit("Unsafe raw image ownership transfer")
+    os.fchmod(fd,0o600)
+    os.fchown(fd,user.pw_uid,user.pw_gid)
+    os.fsync(fd)
+finally: os.close(fd)
+PYOWNER
+  fi
+  stage 'Backup completed and verified'
+  printf 'Backup: %s (%s)\n' "$package" "$(human "$(stat -c %s -- "$package")")"
+  note 'Extract the ZIP64 package and read READ-ME-FIRST.txt before restoration.'
+else
+  pack_finished=1
+  note 'Single-file packaging did not finish. Verified backup data retained.'
+  note "Inspect $dest; use --tidy for completed system backups in their original directory."
+  fail 'Backup compression verified, but final ZIP64 consolidation incomplete.'
+fi
+printf 'Work completed in %s.\n' "$(elapsed)"
+note 'Keep a copy of the archive and recovery instructions on a separate physical disk.'
+note 'The archive is not encrypted. Integrity verification is not a recovery boot test.'
+\n'*}
+      retry_workspace_id=${retry_workspace_info##*
+    bundle_metadata "$previous" "$retry_archive" system || fail 'Final packaging incomplete; verified compressed data retained.'
+    if [[ -n $retry_workspace ]]; then
+      # Keep the workspace directory and its receipts for audit; release only
+      # the three redundant hard links after successful consolidation.
+      python3 -I - "$retry_workspace" <<'PYCLEANRETRY'
+import os,pathlib,stat,sys
+p=pathlib.Path(sys.argv[1]); st=p.lstat()
+if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o700:
+    raise SystemExit("Package verified; untrusted old workspace left untouched.")
+for name in ("archive","checksum","restore"):
+    f=p/name
+    if not f.exists() and not f.is_symlink(): continue
+    st=f.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022:
+        raise SystemExit("Package verified; unexpected old workspace file left untouched.")
+    f.unlink()
+fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY)
+try: os.fsync(fd)
+finally: os.close(fd)
+PYCLEANRETRY
+    fi
+    stage 'Backup completed and verified'
+    exit 0
+  fi
+  if [[ $profile == ext4 && -z $retry_raw ]]; then fail 'No verified Ext4 raw image to resume. Start a new backup.'; fi
+  approved=1
+  if [[ -n $retry_raw ]]; then
+    mode=pack; source=$retry_raw
+    valid_source
+    [[ $dest != @image ]] || dest=$dir
+  fi
+fi
+# Normalize numeric selections before escalation, never after driver numbering changes.
+if (( ! retry && ! plan )); then
+  if (( gpu_explicit )) && [[ $gpu_policy =~ ^[0-9]{1,6}$ ]]; then gpu_select
+  elif (( gpu_explicit )) && ! gpu_valid_policy "$gpu_policy"; then fail 'Invalid GPU policy.'; fi
+fi
+gpu_offer_setup() {
+  (( EUID != 0 && ! approved && ! pack_approved )) && [[ -t 0 && $gpu_policy != none ]] || return 0
+  local stable pci name status uuid available=0 missing=0 opencl_missing=0
+  while IFS=$'\t' read -r stable pci name status uuid; do
+    [[ $gpu_policy == auto || $gpu_policy == "$stable" || $gpu_policy == "$pci" ]] || continue
+    case $status in
+      'nvCOMP candidate'*) available=1;;
+      'nvCOMP not available') missing=1;;
+      'OpenCL backend unavailable'|'CUDA device unavailable') opencl_missing=1;;
+    esac
+  done < <(gpu_inventory)
+  if (( missing && ! available )); then
+    if confirm 'Install optional NVIDIA compression libraries (no system or driver changes)?'; then gpu_setup || :; fi
+  fi
+  if (( opencl_missing )); then
+    if [[ -f $gpu_helper && ! -x $HOME/.local/share/system-backup/opencl-venv/bin/python ]] && ! python3 -I -c 'import pyopencl' >/dev/null 2>&1; then
+      if confirm 'Install optional OpenCL libraries for AMD/Intel/NVIDIA GPUs?'; then opencl_setup || :; fi
+    else
+      note 'OpenCL runtime/device not available; CPU remains available. Run --gpu setup-opencl for guidance.'
+    fi
+  fi
+}
+# Confirm the integrated imaging profile before privileged execution.
+if [[ $mode == build ]]; then
+  if (( ! approved )); then
+    show_build_plan
+    if [[ $POWER_STATE != connected && $POWER_STATE != no-battery ]]; then
+      printf '\n'
+      require_power
+    fi
+    heading 'Backup options'
+    if [[ $profile == ext4 ]]; then
+      omit=no
+      confirm 'Proceed with a live, non-atomic copy of the system disk only (all other drives excluded)?' || fail 'Cancelled before imaging.'
+      [[ -n $dest || -n $ext4_default ]] || fail 'No suitable separate destination; specify --destination DIRECTORY.'
+      choose_dest "$ext4_default"
+      ext4_destination "$dest"
+      ext4_check_staging_space "$dest"
+    else
+      if confirm 'Exclude OneDrive (only if fully synchronized, for all users)?'; then omit=yes; else omit=no; fi
+      note "Press Enter to save in your private $ownerhome/System-Backups directory."
+      choose_dest "$ownerhome/System-Backups"
+    fi
+    if (( ! gpu_explicit )); then gpu_select; fi
+    gpu_offer_setup
+    heading 'Ready to create backup'
+    row 'OneDrive' "$([[ $omit == yes ]] && echo 'Excluded' || echo 'Included')"
+    if [[ $dest == @image ]]; then row 'Destination' "$base/<timestamp>/"; else row 'Destination' "$dest"; check_space "$dest"; fi
+    row 'Compression' "Zstandard, adaptive up to level $level"
+    row 'GPU preference' "$gpu_policy"
+    row 'Raw image' "$([[ $keep == 1 ]] && echo 'Retained' || echo 'Removed only after verification')"
+    row 'Sleep protection' 'Temporary inhibitor (if available)'
+    note 'Keep power connected; close apps and avoid system updates.'
+    confirm 'Create and package this backup?' || fail 'Cancelled. No image created.'
+    require_power
+  fi
+else
+  valid_source
+  if (( ! approved && ! pack_approved )); then
+    printf '\nExisting image: %s\n' "$source"
+    printf '%s\n' 'Includes: every byte in the existing image. Compression does not add or exclude files.'
+    if [[ -r $dir/home-exclusions.txt ]]; then printf '%s\n' 'Recorded home exclusions from its builder:'; cat -- "$dir/home-exclusions.txt"; fi
+    choose_dest "$dir"
+    [[ $dest != @image ]] || dest=$dir
+    if (( ! gpu_explicit )); then gpu_select; fi
+    gpu_offer_setup
+    printf 'Archive destination: %s\nGPU preference: %s\n' "$dest" "$gpu_policy"
+    printf 'Compression: Zstandard, adaptive up to level %s; %s\n' "$level" "$([[ $keep == 1 ]] && echo 'retain raw image' || echo 'remove raw image only after verification')"
+    check_space "$dest"
+    logical=$(stat -c %s -- "$source"); allocated=$(du -B1 -- "$source" | awk 'NR==1 {print $1}')
+    estimate=$((allocated + allocated/10 + 64*1024*1024))
+    printf 'Raw image apparent size: %s; allocated size: %s\n' "$(human "$logical")" "$(human "$allocated")"
+    printf 'Estimated archive working space: %s (approximate; the space guard remains active).\n' "$(human "$estimate")"
+    confirm 'Package this image?' || fail 'Cancelled. No image changed.'
+    require_power
+  fi
+fi
+# Escalate only if needed; the approved plan is carried forward, not repeated.
+if (( EUID != 0 && ! pack_approved )); then
+  need=0
+  if [[ $mode == build ]]; then need=1
+  elif [[ ! -r $source || ! -w $dest ]] || { (( ! keep )) && [[ ! -w $dir ]]; }; then need=1; fi
+  if (( need )); then
+    confirm 'Administrator access is needed for this operation. Continue?' || fail 'Administrator access declined.'
+    self=$(realpath -e -- "${BASH_SOURCE[0]}")
+    args=(--approved --destination "$dest" --gpu "$gpu_policy"); (( ! keep )) || args+=(--keep)
+    if [[ $mode == build ]]; then args+=(--onedrive-policy "$omit"); else args+=(-- "$source"); fi
+    command -v sudo >/dev/null || fail "sudo is not available."
+    protected_run sudo -- env IMAGE_PACK_LEVEL="$level" IMAGE_PACK_THREADS="$threads" IMAGE_PACK_RESERVE_MIB="$reserve_mib" bash "$self" "${args[@]}"
+    exit $?
+  fi
+fi
+# Non-privileged packaging also gets a temporary inhibitor.
+if [[ $mode == pack ]] && (( ! approved && ! pack_approved )); then
+  args=(--internal-pack-approved --destination "$dest" --gpu "$gpu_policy"); (( ! keep )) || args+=(--keep)
+  protected_run env IMAGE_PACK_LEVEL="$level" IMAGE_PACK_THREADS="$threads" IMAGE_PACK_RESERVE_MIB="$reserve_mib" bash "$self" "${args[@]}" -- "$source"
+  exit $?
+fi
+# Recheck power immediately before actual work, including after authentication.
+require_power
+work=''; buildwork=''; pack_finished=0
+cleanup() { local rc=$?; if (( pack_finished )) && [[ -n $work && -d $work ]]; then rm -rf -- "$work"; elif [[ -n $work && -d $work ]]; then note "Compression checkpoints retained: $work" >&2; fi; [[ -z $buildwork || ! -d $buildwork ]] || rm -rf -- "$buildwork"; if (( rc )); then printf '\nStopped (status %s). Any unremoved source image is retained.\n' "$rc" >&2; fi; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+if [[ $mode == build ]]; then
+  (( EUID == 0 )) || fail 'Recovery imaging requires administrator access.'
+  if (( ! retry )); then
+    exec {buildlock}>/run/system-backup-build.lock
+    flock -n "$buildlock" || fail 'Another system recovery backup is running.'
+  fi
+  if [[ $dest != @image ]]; then check_space "$dest"; fi
+  buildwork=$(mktemp -d)
+  builder=(bash "$self" --internal-build "$omit" "$dest" "$keep" "$level" "$threads" "$reserve_mib" "$previous" "$retry_delete" "$resume_build" "$gpu_policy")
+  if [[ $(findmnt -n -o FSTYPE -M /) == ext4 ]]; then
+    unshare --mount --propagation private -- "${builder[@]}" 2>&1 | tee "$buildwork/builder.log"
+  else
+    "${builder[@]}" 2>&1 | tee "$buildwork/builder.log"
+  fi
+  source=$(awk '/^COMPLETE: / {sub(/^COMPLETE: /, ""); p=$0} END {print p}' "$buildwork/builder.log")
+  [[ $source == /* && -f $(dirname -- "$source")/COMPLETE ]] || fail 'Integrated creator did not report a completed image. Nothing removed.'
+  valid_source
+  [[ $dest != @image ]] || dest=$dir
+  stage "Pre-compression power check"
+  require_power
+fi
+[[ -d $dest && -w $dest ]] || fail 'Destination is not writable. Source retained; retry with another directory.'
+archive=$dest/$name.zst; instructions=$archive.restore.txt
+package_name=${name%.img}.backup.zip
+package=$dest/$package_name
+# Lock both the source inode and destination directory for cooperating runs.
+exec {srcfd}<"$source"; flock -n "$srcfd" || fail 'Image is already being processed.'
+exec {lockfd}<"$dest"; flock -n "$lockfd" || fail 'Another image-pack operation is active in the destination.'
+for p in "$archive" "$archive.sha256" "$archive.blake3" "$instructions" "$package"; do [[ ! -e $p && ! -L $p ]] || fail "Output already exists: $p. Choose a different destination; nothing overwritten."; done
+check_space "$dest"
+logical=$(stat -c %s -- "$source"); allocated=$(du -B1 -- "$source" | awk 'NR==1 {print $1}')
+free=$(avail "$dest"); estimate=$((allocated + allocated/10 + 64*1024*1024))
+# Allocated size is a rough heuristic, particularly on compressed filesystems.
+printf 'Raw image apparent size: %s; allocated size: %s\n' "$(human "$logical")" "$(human "$allocated")"
+printf 'Planning estimate for archive working space: %s (not a guarantee).\n' "$(human "$estimate")"
+if (( free - reserve < estimate )); then
+  printf '%s\n' 'WARNING: free space is below the estimate. The original will be retained if the archive cannot fit.' >&2
+  confirm 'Try compression anyway with the free-space guard enabled?' || fail 'Choose another destination and retry.'
+fi
+# Stable private workspace tied to the canonical input path.
+work_id=$(printf '%s' "$source" | sha256sum); work_id=${work_id%% *}
+work=$dest/.system-backup-pack-${work_id:0:24}
+if [[ ! -e $work && ! -L $work ]]; then mkdir -m700 -- "$work"; fi
+[[ -d $work && ! -L $work && $(stat -c %u "$work") == "$EUID" && $(stat -c %a "$work") == 700 ]] ||
+  fail 'Untrusted compression workspace; nothing overwritten.'
+
+# Test private-file support before doing expensive work. Never broaden original access.
+# Privileged intermediates remain root-owned until final verification and cleanup.
+private_mode=600
+private_file() {
+  local f=$1 m
+  [[ $(stat -c %u -- "$f") == "$EUID" ]] || fail 'Destination cannot preserve safe working-file ownership.'
+  chmod "$private_mode" "$f" || fail 'Destination cannot preserve private file permissions.'
+  m=$(stat -c %a -- "$f"); [[ $m == "$private_mode" ]] || fail 'Destination cannot enforce private file permissions. Use a Linux filesystem or encrypted storage.'
+}
+: > "$work/permission-test"; private_file "$work/permission-test"; rm -- "$work/permission-test"
+signature() { stat -c '%d:%i:%s:%y:%z' -- "$source"; }
+before=$(signature)
+expected=''; raw_alg=$(preferred_hash)
+for receipt in BLAKE3SUMS SHA256SUMS; do
+  if [[ -f $dir/$receipt ]]; then
+    candidate=$(awk -v n="$name" 'substr($0,67)==n && substr($0,65,2) ~ /^ [ *]$/ {print substr($0,1,64)}' "$dir/$receipt")
+    if [[ -n $candidate ]]; then
+      expected=$candidate
+      if [[ $receipt == BLAKE3SUMS ]]; then raw_alg=blake3; else raw_alg=sha256; fi
+      break
+    fi
+  fi
+done
+stage "Checkpointed adaptive compression (zstd maximum level $level, threads $threads)"
+gpu_data=''; gpu_runner='[]'; opencl_runner='[]'
+if [[ $gpu_policy != none ]]; then
+  gpu_data=$(gpu_inventory) || note 'GPU discovery failed; using CPU.'
+  gpu_runner=$(gpu_runtime) || gpu_runner='[]'
+  opencl_runner=$(gpu_runtime opencl) || opencl_runner='[]'
+fi
+direct_zip_helper=$(dirname -- "$(realpath -e -- "$self")")/backends/direct_zip.py
+[[ -f $direct_zip_helper ]] || fail 'Direct ZIP module missing; clone the complete repository.'
+python3 -I - "$source" "$work" "$level" "$threads" "$reserve" "$expected" "$raw_alg" "$gpu_policy" "$gpu_data" "$gpu_runner" "$opencl_runner" "$gpu_helper" "$direct_zip_helper" <<'PYCHUNKS'
+import hashlib,json,os,stat,subprocess,sys,shutil,time,threading,zlib,importlib.util
+from pathlib import Path
+source,work=map(Path,sys.argv[1:3])
+level,threads,reserve=map(int,sys.argv[3:6])
+expected=sys.argv[6]
+raw_alg=sys.argv[7]
+gpu_policy,gpu_data=sys.argv[8:10]
+gpu_runner=json.loads(sys.argv[10])
+opencl_runner=json.loads(sys.argv[11]); opencl_helper=sys.argv[12]
+sys.dont_write_bytecode=True
+spec=importlib.util.spec_from_file_location("direct_zip",sys.argv[13])
+direct_zip=importlib.util.module_from_spec(spec);spec.loader.exec_module(direct_zip)
+image_member=source.name+".zst"
+CHUNK=1024**3
+BLOCK=4*1024**2
+statepath=work/"compression.json"
+outpath=work/"archive"
+def stop(message): raise SystemExit(message)
+def identity():
+    st=source.stat()
+    return [subprocess.check_output(["findmnt","-rn","-T",str(source),"-o","FSTYPE,UUID,FSROOT"],text=True).strip(),st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+def syncdir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+def save(state):
+    temp=statepath.with_suffix(".new")
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w") as f:
+        json.dump(state,f);f.flush();os.fsync(f.fileno())
+    os.replace(temp,statepath);syncdir(work)
+def trusted(path):
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022:
+        stop("Untrusted checkpoint: "+str(path))
+def digest_range(f,start,count,aggregate,crc):
+    h=hashlib.sha256();f.seek(start)
+    while count:
+        b=f.read(min(BLOCK,count))
+        if not b: stop("Checkpoint archive truncated")
+        h.update(b);count-=len(b)
+        if aggregate is not None:
+            aggregate.update(b);crc=zlib.crc32(b,crc)
+    return h.hexdigest(),crc
+def capacity(f,needed):
+    st=os.fstatvfs(f.fileno())
+    if st.f_bavail*st.f_frsize < reserve+needed:
+        stop("Insufficient space; completed compression frames retained.")
+ident=identity()
+if statepath.exists() or statepath.is_symlink():
+    trusted(statepath);state=json.loads(statepath.read_text())
+    if state.get("schema") not in (1,2) or state.get("identity")!=ident or state.get("chunk")!=CHUNK or state.get("level")!=level:
+        stop("Source image or compression settings changed; checkpoint retained for review.")
+    receipt_alg=raw_alg
+    raw_alg=state.get("raw_algorithm","sha256")
+    raw=state.get("raw_digest",state.get("raw_sha256"))
+    if expected and (expected!=raw or receipt_alg!=raw_alg): stop("Original checksum changed.")
+    if raw_alg not in ("sha256","blake3"): stop("Unknown checkpoint hash algorithm.")
+    if raw_alg=="blake3" and not shutil.which("b3sum"): stop("Install b3sum to verify this existing BLAKE3 checkpoint.")
+else:
+    if outpath.exists() or outpath.is_symlink(): stop("Archive exists without a checkpoint; inspect it manually.")
+    if expected:
+        if len(expected)!=64 or any(c not in "0123456789abcdef" for c in expected): stop("Invalid original checksum")
+        raw=expected
+        if raw_alg=="blake3" and not shutil.which("b3sum"): stop("Install b3sum to verify the original BLAKE3 receipt.")
+    else:
+        print(f"    Calculating original {raw_alg} (once)",flush=True)
+        if raw_alg=="blake3":
+            try:
+                raw=subprocess.check_output(["b3sum","--",str(source)],text=True).split()[0]
+                if len(raw)!=64 or any(c not in "0123456789abcdef" for c in raw): raise ValueError("Invalid BLAKE3 digest")
+            except (OSError,subprocess.SubprocessError,IndexError,ValueError):
+                print("    BLAKE3 unavailable; using SHA-256.",flush=True)
+                raw_alg="sha256"
+        if raw_alg=="sha256":
+            with source.open("rb") as f: raw=hashlib.file_digest(f,"sha256").hexdigest()
+    if identity()!=ident: stop("Source changed during hashing.")
+    fd=os.open(outpath,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"wb") as initial:
+        initial.write(direct_zip.header(image_member))
+        initial.flush();os.fsync(initial.fileno())
+    syncdir(work)
+    state=dict(schema=2,identity=ident,chunk=CHUNK,level=level,raw_algorithm=raw_alg,raw_digest=raw,frames=[])
+    save(state)
+trusted(outpath)
+direct=state["schema"]==2
+prefix=len(direct_zip.header(image_member)) if direct else 0
+size=ident[2]
+# Benchmarks use bounded samples from the actual image, not synthetic zero data.
+# GPU code runs in a separate process: no CUDA dependency in the recovery path.
+gpu_code=r"""
+import sys,subprocess
+from nvidia import nvcomp
+codec=nvcomp.Codec(algorithm="Zstd",bitstream_kind=nvcomp.BitstreamKind.RAW)
+while True:
+    data=sys.stdin.buffer.read(8*1024**2)
+    if not data: break
+    result=codec.encode(nvcomp.as_array(data).cuda())
+    packed=bytes(result.cpu())
+    # Validate each GPU-produced standard frame with the independent CPU decoder.
+    if subprocess.run(["zstd","-dc"],input=packed,capture_output=True,check=True,timeout=30).stdout!=data:
+        raise RuntimeError("GPU frame failed independent CPU round-trip")
+    sys.stdout.buffer.write(packed)
+"""
+cpu_count=len(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else (os.cpu_count() or 1)
+mem=512*1024**2
+try:
+    with open("/proc/meminfo") as f:
+        mem=int(next(line.split()[1] for line in f if line.startswith("MemAvailable:")))*1024
+except (OSError,StopIteration,ValueError): pass
+# Limit automatic worker counts by available RAM; explicitly requested counts are respected.
+max_workers=max(1,min(cpu_count,32,mem//(256*1024**2)))
+base_workers=threads or max(1,min(max_workers,(cpu_count+1)//2))
+fixed=["zstd","-T"+str(base_workers),"-"+str(level),"--check","-c"]
+single=["zstd","-T1","-"+str(level),"--check","-c"]
+basic=["zstd","-1","--check","-c"]
+selected=fixed
+best_cpu=fixed
+gpu_candidates=[]
+for line in gpu_data.splitlines():
+    fields=line.split("\t")
+    if len(fields)!=5: continue
+    stable,pci,name,status,uid=fields
+    if gpu_policy not in ("auto",stable,pci) and gpu_policy.lower() not in (stable.lower(),pci.lower()): continue
+    if status.startswith("OpenCL candidate") and uid.startswith("ocl:") and opencl_runner and shutil.which("timeout"):
+        try:
+            d=json.loads(uid[4:])
+            cmd=["timeout","--kill-after=5s","180s"]+opencl_runner+[opencl_helper,"--encode",d["selector"],d["vendor"],d["name"],d["pci"]]
+            gpu_candidates.append((name+" (OpenCL)",cmd))
+        except (ValueError,KeyError,TypeError): pass
+        continue
+    if uid=="-" or not status.startswith("nvCOMP candidate"): continue
+    # Mask all other NVIDIA GPUs. UUID remains stable across CUDA numbering changes.
+    # Insert CUDA visibility after setpriv's environment reset.
+    if not gpu_runner: continue
+    cmd=["timeout","--kill-after=5s","180s"]+gpu_runner[:-2]+["env","CUDA_VISIBLE_DEVICES="+uid]+gpu_runner[-2:]+["-c",gpu_code]
+    if shutil.which("timeout") and shutil.which("env"):
+        gpu_candidates.append((name,cmd))
+gpu_commands=[cmd for _,cmd in gpu_candidates]
+if gpu_policy=="none": print("    GPU disabled; CPU only.",flush=True)
+elif not gpu_candidates: print(f"    GPU preference {gpu_policy}: no usable GPU compression backend; CPU fallback.",flush=True)
+
+try:
+    helptext=subprocess.check_output(["zstd","--help"],stderr=subprocess.STDOUT,text=True)
+except (OSError,subprocess.SubprocessError): helptext=""
+if (size>=64*1024**2 or (gpu_candidates and gpu_policy!="auto" and size>0)) and sum(f[0] for f in state["frames"])<size:
+    sample_size=max(1,min(8*1024**2,size//3))
+    with source.open("rb") as f:
+        parts=[]
+        for start in (0,(size-sample_size)//2,size-sample_size):
+            f.seek(start);parts.append(f.read(sample_size))
+        sample=b"".join(parts)
+    # Model output cost using a conservative storage estimate, adjusted by a small
+    # actual write+fsync probe on the destination when there is spare space.
+    rate=200*1024**2
+    try:
+        if shutil.disk_usage(work).free>reserve+64*1024**2:
+            import tempfile
+            t=time.monotonic()
+            with tempfile.TemporaryFile(dir=work) as f:
+                # Random data avoids transparent filesystem compression.
+                probe=os.urandom(8*1024**2)
+                t=time.monotonic()
+                f.write(probe);f.flush();os.fsync(f.fileno())
+                rate=max(10*1024**2,len(probe)/max(.001,time.monotonic()-t))
+    except OSError: pass
+    candidates=[]
+    for workers in sorted({base_workers,threads or max_workers}):
+        for lev in sorted({1,min(3,level),level}):
+            candidates.append((f"CPU {workers} workers, level {lev}",["zstd","-T"+str(workers),"-"+str(lev),"--check","-c"]))
+    if "--adapt" in helptext and level>1:
+        candidates.append((f"CPU adaptive 1-{level}",["zstd","-T"+str(base_workers),f"--adapt=min=1,max={level}","--check","-c"]))
+    for name,cmd in gpu_candidates:
+        candidates.append((f"GPU {name} (standard Zstd)",cmd))
+    best=float("inf"); best_cpu_score=float("inf")
+    print("    Benchmarking compression on sampled image data...",flush=True)
+    for label,cmd in candidates:
+        try:
+            t=time.monotonic()
+            packed=subprocess.run(cmd,input=sample,capture_output=True,check=True,timeout=30).stdout
+            duration=time.monotonic()-t
+            decoded=subprocess.run(["zstd","-dc"],input=packed,capture_output=True,check=True,timeout=30).stdout
+            if decoded!=sample: continue
+            score=max(duration,len(packed)/rate)
+            # Explicit preference is honored whenever that GPU passes validation.
+            if gpu_policy not in ("auto","none") and cmd in gpu_commands: score=-1
+            print(f"      {label}: {len(sample)/max(duration,.001)/1024**2:.0f} MiB/s, {100*len(packed)/len(sample):.1f}% size",flush=True)
+            if cmd not in gpu_commands and score<best_cpu_score:
+                best_cpu_score=score;best_cpu=cmd
+            if score<best:
+                best=score;selected=cmd;selected_label=label
+        except (OSError,subprocess.SubprocessError): continue
+    if best<float("inf"):
+        print("    Selected: "+selected_label+"; "+("GPU" if selected in gpu_commands else "CPU"),flush=True)
+        if gpu_candidates and gpu_policy not in ("auto","none") and selected not in gpu_commands:
+            print("    Preferred GPU failed validation; CPU fallback.",flush=True)
+    del sample,parts
+with source.open("rb") as src,outpath.open("r+b",buffering=0) as out:
+    offset=0;position=prefix
+    archive_hash=hashlib.sha256() if direct else None
+    archive_crc=0
+    frames=state["frames"]
+    for frame in frames:
+        n,c,h=frame
+        if n!=min(CHUNK,size-offset) or n<=0 or type(c)!=int or c<=0:
+            stop("Invalid checkpoint record")
+        digest,archive_crc=digest_range(out,position,c,archive_hash,archive_crc)
+        if digest!=h: stop("Saved compression frame failed verification.")
+        offset+=n;position+=c
+    # Discard only bytes after the last durable, verified frame.
+    if out.seek(0,2)<position: stop("Checkpoint archive truncated")
+    out.truncate(position);out.seek(position)
+    if offset: print(f"    Resuming at {offset/1024**3:.1f} GiB / {size/1024**3:.1f} GiB",flush=True)
+    src.seek(offset)
+    while offset<size:
+        if identity()!=ident: stop("Source image changed.")
+        n=min(CHUNK,size-offset)
+        # A temporary raw chunk is avoided: dd streams the exact range to zstd.
+        # 1 GiB and 4 MiB blocks align; the final frame may be shorter.
+        start=offset
+        # Retry an unsuccessful acceleration backend from the last durable
+        # checkpoint. Space errors and filesystem write failures are not hidden.
+        choices=[]
+        for cmd in (selected,best_cpu,fixed,single,basic):
+            if cmd not in choices: choices.append(cmd)
+        for cmd in choices:
+            out.truncate(position);out.seek(position)
+            dd=subprocess.Popen(["dd","if="+str(source),"bs="+str(BLOCK),"skip="+str(start//BLOCK),
+                "count="+str((n+BLOCK-1)//BLOCK),"status=none"],stdout=subprocess.PIPE)
+            z=None
+            h=hashlib.sha256();written=0;ok=False
+            candidate_hash=archive_hash.copy() if direct else None
+            candidate_crc=archive_crc
+            try:
+                z=subprocess.Popen(cmd,stdin=dd.stdout,stdout=subprocess.PIPE)
+                dd.stdout.close()
+                while True:
+                    data=z.stdout.read(BLOCK)
+                    if not data: break
+                    capacity(out,len(data))
+                    view=memoryview(data)
+                    while view:
+                        nwrite=out.write(view)
+                        if not nwrite: stop("Short archive write")
+                        view=view[nwrite:]
+                    h.update(data);written+=len(data)
+                    if direct:
+                        candidate_hash.update(data);candidate_crc=zlib.crc32(data,candidate_crc)
+                zrc=z.wait();drc=dd.wait()
+                ok=(zrc==0 and drc==0 and written>0)
+            except FileNotFoundError:
+                ok=False
+            finally:
+                for proc in (z,dd):
+                    if proc is not None and proc.poll() is None: proc.kill();proc.wait()
+                if dd.stdout: dd.stdout.close()
+                if z is not None and z.stdout: z.stdout.close()
+            if ok and cmd in gpu_commands:
+                # Independently validate the unprivileged worker's exact frame.
+                out.flush()
+                proc=subprocess.Popen(["zstd","-dc"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+                errors=[]
+                def feed_frame():
+                    try:
+                        with outpath.open("rb") as f:
+                            f.seek(position)
+                            left=written
+                            while left:
+                                data=f.read(min(BLOCK,left))
+                                if not data: raise OSError("Truncated GPU frame")
+                                proc.stdin.write(data);left-=len(data)
+                    except (OSError,ValueError) as e: errors.append(e)
+                    finally:
+                        try: proc.stdin.close()
+                        except OSError as e: errors.append(e)
+                feeder=threading.Thread(target=feed_frame);feeder.start()
+                try:
+                    with source.open("rb") as original:
+                        original.seek(start); left=n
+                        while left:
+                            data=proc.stdout.read(min(BLOCK,left))
+                            if not data or data!=original.read(len(data)):
+                                ok=False;break
+                            left-=len(data)
+                        if left or proc.stdout.read(1): ok=False
+                finally:
+                    if not ok and proc.poll() is None: proc.kill()
+                    proc.stdout.close();feeder.join()
+                    if proc.wait()!=0 or errors: ok=False
+            if ok:
+                selected=cmd
+                if direct:
+                    archive_hash=candidate_hash;archive_crc=candidate_crc
+                break
+            print("    Compression backend failed; retrying this frame with a simpler backend.",flush=True)
+        else: stop("Compression frame failed on all backends.")
+        if identity()!=ident: stop("Source changed during compression.")
+        out.flush();os.fsync(out.fileno())
+        frames.append([n,written,h.hexdigest()]);save(state)
+        offset+=n;position+=written
+        print(f"    {offset/1024**3:6.1f} / {size/1024**3:.1f} GiB  ({100*offset/max(size,1):5.1f}%)",flush=True)
+    if not size and not frames:
+        # Empty standalone images still need a valid Zstandard frame.
+        stop("Empty images are not supported.")
+    if direct:
+        direct_zip.seal_image(out,image_member,position-prefix,archive_crc)
+        (work/"direct.digest").write_text(archive_hash.hexdigest()+"\n")
+# Verify compressed output and compute its checksum in a single read pass.
+# Existing SHA-256 checkpoints remain readable; new receipts identify the algorithm.
+(work/"raw.digest").write_text(raw+"\n")
+(work/"raw.algorithm").write_text(raw_alg+"\n")
+PYCHUNKS
+raw=$(cat "$work/raw.digest"); raw_alg=$(cat "$work/raw.algorithm")
+[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+direct_mode=0
+if [[ -f $work/direct.digest ]]; then
+  direct_mode=1
+  archive_alg=sha256
+else archive_alg=$(preferred_hash); fi
+manifest=$archive.$archive_alg
+
+# Both hash processes and the CPU decoder run concurrently. Explicitly wait for
+# every process and propagate failures; no unchecked process substitutions.
+verify_archive() {
+python3 -I - "$work/archive" "$raw_alg" "$archive_alg" "$raw" "$logical" "$direct_mode" "$name.zst" > "$work/verified.digest" <<'PYVERIFY'
+import hashlib,subprocess,sys,threading,zipfile,contextlib,time
+path,raw_alg,archive_alg,expected,size,direct,member=sys.argv[1:]
+def command(alg):
+    return ["b3sum"] if alg=="blake3" else ["sha256sum"]
+def checked(p):
+    data=p.stdout.read()
+    if p.wait()!=0: raise RuntimeError("Hash or decoder failed")
+    return data.decode().split()[0]
+procs=[]
+try:
+    archive=subprocess.Popen(command(archive_alg),stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(archive)
+    decoder=subprocess.Popen(["zstd","-dc"],stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(decoder)
+    rawhash=subprocess.Popen(command(raw_alg),stdin=subprocess.PIPE,stdout=subprocess.PIPE);procs.append(rawhash)
+    errors=[]; total=[0]
+    def decode():
+        last=0
+        try:
+            while data:=decoder.stdout.read(4*1024**2):
+                total[0]+=len(data)
+                rawhash.stdin.write(data)
+                now=time.monotonic()
+                if now-last>=5:
+                    print(f"    Verified raw bytes: {total[0]/1024**3:.1f} / {int(size)/1024**3:.1f} GiB",file=sys.stderr,flush=True)
+                    last=now
+        except Exception as e:
+            errors.append(e)
+            # Unblock the producer if the consumer has failed.
+            if decoder.poll() is None: decoder.kill()
+        finally: rawhash.stdin.close()
+    worker=threading.Thread(target=decode);worker.start()
+    try:
+        with contextlib.ExitStack() as stack:
+            if direct=="1":
+                z=stack.enter_context(zipfile.ZipFile(path))
+                f=stack.enter_context(z.open(member))
+            else:
+                f=stack.enter_context(open(path,"rb"))
+            while data:=f.read(4*1024**2):
+                archive.stdin.write(data);decoder.stdin.write(data)
+    finally:
+        archive.stdin.close();decoder.stdin.close();worker.join()
+    if errors: raise errors[0]
+    if decoder.wait()!=0 or total[0]!=int(size): raise RuntimeError("Decoded size or stream invalid")
+    if checked(rawhash)!=expected: raise RuntimeError("Decompressed checksum does not match original")
+    print(checked(archive))
+finally:
+    for p in procs:
+        if p.poll() is None: p.kill();p.wait()
+PYVERIFY
+}
+write_receipts() {
+if [[ $archive_alg == blake3 ]]; then archive_tool=b3sum; else archive_tool=sha256sum; fi
+if [[ $raw_alg == blake3 ]]; then raw_tool=b3sum; else raw_tool=sha256sum; fi
+# Keep the checksum file strictly compatible with both checksum utilities.
+printf '%s  %s\n' "$compressed" "$name.zst" > "$work/checksum"
+cat > "$work/restore" <<RESTORE
+Verified Zstandard disk image package, created $(date -Is).
+Archive: $name.zst
+Raw image: $name
+Raw $raw_alg: $raw
+Raw byte length: $logical
+
+Verify the archive in its directory: $archive_tool -c '$name.zst.$archive_alg'
+If BLAKE3 is used, install b3sum on the recovery system; GPU tools are never required.
+Decompress to a NEW output file on a filesystem that supports large sparse files:
+  zstd -d --sparse '$name.zst' -o '$name'
+Verify the resulting raw image against the raw $raw_alg above before restoration:
+  $raw_tool -- '$name'
+Do not overwrite a disk containing your only backup. This package is not encrypted.
+A passing checksum is not a successful recovery boot test.
+RESTORE
+if [[ -r $dir/RESTORE.txt ]]; then printf '\n--- Original builder recovery instructions ---\n' >> "$work/restore"; cat -- "$dir/RESTORE.txt" >> "$work/restore"; fi
+}
+if (( direct_mode )); then
+  compressed=$(cat "$work/direct.digest")
+  [[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
+  write_receipts
+  bundle_kind=image
+  if [[ -f $dir/COMPLETE && -f $dir/settings.json && $EUID == 0 ]]; then bundle_kind=system; fi
+  stage 'Finalizing ZIP64 directory and recovery metadata (no image copy)'
+  python3 -I "$direct_zip_helper" prepare "$work" "$dir" "$name" "$bundle_kind"
+  zip_identity=$(python3 -I "$direct_zip_helper" identity "$work/archive")
+  stage 'Verifying final ZIP64 image, CRC and decoded raw checksum'
+  verify_archive || fail 'Final ZIP verification failed; source and checkpoints retained.'
+  [[ $(cat "$work/verified.digest") == "$compressed" ]] || fail 'Final ZIP compressed checksum differs; source retained.'
+  [[ $(python3 -I "$direct_zip_helper" identity "$work/archive") == "$zip_identity" ]] || fail 'Final ZIP changed during verification.'
+  [[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+  python3 -I "$direct_zip_helper" publish "$work" "$package" "$dir" "$bundle_kind" "$zip_identity"
+  if (( ! keep )); then
+    [[ $(signature) == "$before" ]] || fail 'Source changed before cleanup; source retained.'
+    rm -- "$source"; sync -f "$dir"
+    printf 'Verified. Original raw image removed.\n'
+  elif (( EUID == 0 )) && [[ $bundle_kind == system ]]; then
+    python3 -I - "$source" <<'PYDIRECTOWNER'
+import os,pwd,stat,sys
+uid=int(os.environ["SUDO_UID"])
+user=pwd.getpwuid(uid)
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+try:
+    st=os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0: raise SystemExit("Unsafe raw image ownership transfer")
+    os.fchmod(fd,0o600);os.fchown(fd,user.pw_uid,user.pw_gid);os.fsync(fd)
+finally: os.close(fd)
+PYDIRECTOWNER
+  fi
+  pack_finished=1
+  stage 'Backup completed and verified'
+  printf 'Backup: %s (%s)\n' "$package" "$(human "$(stat -c %s -- "$package")")"
+  printf 'Work completed in %s.\n' "$(elapsed)"
+  note 'Extract the ZIP64 package and read READ-ME-FIRST.txt before restoration.'
+  note 'The archive is not encrypted. Integrity verification is not a recovery boot test.'
+  exit 0
+fi
+stage "Verifying decompressed contents ($raw_alg) and hashing archive ($archive_alg)"
+if ! verify_archive; then
+  if [[ $archive_alg == blake3 && $raw_alg == sha256 ]]; then
+    note 'Verification with optional archive BLAKE3 failed; retrying with SHA-256.'
+    archive_alg=sha256; manifest=$archive.sha256
+    verify_archive || fail 'Archive verification failed; source retained.'
+  else fail 'Archive verification failed; source retained.'; fi
+fi
+compressed=$(cat "$work/verified.digest")
+[[ $compressed =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid compressed checksum.'
+[[ $(signature) == "$before" ]] || fail 'Source changed during compression.'
+write_receipts
+# Apply the private ownership and permissions checked before compression.
+for f in archive checksum restore; do private_file "$work/$f"; done
+sync -f "$work/archive"; sync -f "$work/checksum"; sync -f "$work/restore"
+# Publish without overwriting. Hard links preferred; GNU mv -n handles filesystems without them.
+publish() {
+  local from=$1 to=$2
+  [[ ! -e $to && ! -L $to ]] || return 1
+  if ln -T -- "$from" "$to" 2>/dev/null; then return 0; fi
+  mv -n -T -- "$from" "$to" || return 1
+  [[ ! -e $from && -f $to && ! -L $to ]]
+}
+publish "$work/archive" "$archive" || fail 'Cannot publish archive; source retained.'
+publish "$work/checksum" "$manifest" || fail 'Cannot publish checksum; source and verified archive retained.'
+publish "$work/restore" "$instructions" || fail 'Cannot publish recovery instructions; source and verified archive retained.'
+sync -f "$dest"
+# Check the final path again before deleting the original.
+final_hash=$(hash_file "$archive_alg" "$archive"); final_hash=${final_hash%% *}
+[[ $final_hash == "$compressed" ]] || fail 'Published archive checksum differs; source retained.'
+if (( ! keep )); then
+  [[ $(signature) == "$before" ]] || fail 'Source changed before cleanup; source retained.'
+  rm -- "$source"; sync -f "$dir"
+  printf 'Verified. Original raw image removed.\n'
+else printf 'Verified. Original raw image retained.\n'; fi
+if [[ -f $dir/COMPLETE && -f $dir/settings.json && $EUID == 0 ]]; then
+  date -Is > "$dir/PACKAGED"
+  chgrp --reference="$dir/settings.json" "$dir/PACKAGED"
+  chmod 640 "$dir/PACKAGED"
+  sync -f "$dir"
+  bundle_kind=system
+else bundle_kind=image
+fi
+stage 'Creating self-contained backup package'
+if bundle_metadata "$dir" "$archive" "$bundle_kind"; then
+  pack_finished=1
+  if (( keep && EUID == 0 )) && [[ $bundle_kind == system ]]; then
+    python3 -I - "$source" <<'PYOWNER'
+import os,pwd,stat,sys
+uid=int(os.environ["SUDO_UID"])
+user=pwd.getpwuid(uid)
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW)
+try:
+    st=os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0: raise SystemExit("Unsafe raw image ownership transfer")
+    os.fchmod(fd,0o600)
+    os.fchown(fd,user.pw_uid,user.pw_gid)
+    os.fsync(fd)
+finally: os.close(fd)
+PYOWNER
+  fi
+  stage 'Backup completed and verified'
+  printf 'Backup: %s (%s)\n' "$package" "$(human "$(stat -c %s -- "$package")")"
+  note 'Extract the ZIP64 package and read READ-ME-FIRST.txt before restoration.'
+else
+  pack_finished=1
+  note 'Single-file packaging did not finish. Verified backup data retained.'
+  note "Inspect $dest; use --tidy for completed system backups in their original directory."
+  fail 'Backup compression verified, but final ZIP64 consolidation incomplete.'
+fi
+printf 'Work completed in %s.\n' "$(elapsed)"
+note 'Keep a copy of the archive and recovery instructions on a separate physical disk.'
+note 'The archive is not encrypted. Integrity verification is not a recovery boot test.'
+\n'}
+    fi
     stage 'Resuming final ZIP64 consolidation'
     bundle_metadata "$previous" "$retry_archive" system || fail 'Final packaging incomplete; verified compressed data retained.'
     if [[ -n $retry_workspace ]]; then

@@ -90,3 +90,21 @@ def workspace_for(attempt, archive, uid=0):
     if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
         return None
     return work
+
+
+def release_workspace_payload(work, expected, uid=0):
+    """Remove only the previously matched redundant payload, from a pinned directory."""
+    import os
+    fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o700:
+            raise ValueError("Untrusted old workspace")
+        payload = os.stat("archive", dir_fd=fd, follow_symlinks=False)
+        identity = f"{st.st_dev}:{st.st_ino}:{payload.st_dev}:{payload.st_ino}"
+        if identity != expected or not stat.S_ISREG(payload.st_mode) or payload.st_uid != uid or payload.st_mode & 0o022:
+            raise ValueError("Old workspace payload identity changed")
+        os.unlink("archive", dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        os.close(fd)

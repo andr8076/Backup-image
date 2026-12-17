@@ -30,7 +30,14 @@ with tempfile.TemporaryDirectory() as td:
     work.mkdir(mode=0o700)
     os.link(archive,work/"archive")
     assert m.workspace_for(attempt,archive,uid)==work
-    (work/"archive").unlink()
+    st=work.stat(); payload=(work/"archive").stat()
+    identity=f"{st.st_dev}:{st.st_ino}:{payload.st_dev}:{payload.st_ino}"
+    try: m.release_workspace_payload(work,"wrong",uid)
+    except ValueError: pass
+    else: raise AssertionError("Unexpected cleanup of changed identity")
+    assert (work/"archive").exists()
+    m.release_workspace_payload(work,identity,uid)
+    assert archive.exists() and not (work/"archive").exists()
     (work/"archive").write_bytes(b"other")
     assert m.workspace_for(attempt,archive,uid) is None
     def reject(message):
